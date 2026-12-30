@@ -41,25 +41,3 @@ services:
           property: connectionString
       - key: GEMINI_API_KEY
         sync: false
-
-  - type: web
-    name: codecanvas-frontend
-    runtime: static
-    branch: main
-    rootDir: apps/frontend
-    buildCommand: npm install && npm run build
-    staticPublishPath: dist
-    envVars:
-      - key: NODE_VERSION
-        value: "22"
-      # Changing any VITE_* variable requires triggering a Static Site rebuild on Render
-      - key: VITE_PRIMARY_BACKEND_URL
-        sync: false
-      - key: VITE_WS_URL
-        sync: false
-      - key: VITE_YJS_WEBSOCKET_URL
-        sync: false
-    routes:
-      - type: rewrite
-        source: /*
-        destination: /index.html
