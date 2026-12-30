@@ -1,6 +1,7 @@
 export type SupportedLanguage = "javascript" | "python" | "cpp" | "go";
 
-const REQUEST_TIMEOUT_MS = 15_000;
+const JDOODLE_TIMEOUT_MS = 25_000;
+const WANDBOX_TIMEOUT_MS = 10_000;
 const MAX_OUTPUT_CHARS = 16_000;
 
 const JDOODLE_CONFIG: Record<SupportedLanguage, { language: string; versionIndex: string }> = {
@@ -58,7 +59,7 @@ async function runWithJDoodle(code: string, language: SupportedLanguage, input: 
                 language: target.language,
                 versionIndex: target.versionIndex,
             }),
-            signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+            signal: AbortSignal.timeout(JDOODLE_TIMEOUT_MS),
         });
     } catch (err: any) {
         throw new FallbackError(`JDoodle network/timeout error: ${err?.message || String(err)}`);
@@ -98,7 +99,7 @@ async function runWithWandbox(code: string, language: SupportedLanguage, input: 
             stdin: input,
             save: false,
         }),
-        signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS),
+        signal: AbortSignal.timeout(WANDBOX_TIMEOUT_MS),
     });
 
     if (!response.ok) {

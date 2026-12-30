@@ -139,7 +139,12 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
 
     useEffect(() => {
         let isCancelled = false;
-        
+
+        if (!navigator.mediaDevices?.getUserMedia) {
+            console.warn("MediaDevices API unavailable (requires HTTPS or localhost).");
+            return;
+        }
+
         navigator.mediaDevices.getUserMedia({ video: true, audio: true })
             .then((stream) => {
                 if (isCancelled) {
@@ -243,6 +248,7 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
             });
             setMicEnabled(false);
         } else {
+            if (!navigator.mediaDevices?.getUserMedia) return;
             try {
                 const newStream = await navigator.mediaDevices.getUserMedia({ audio: true });
                 const newTrack = newStream.getAudioTracks()[0];
@@ -268,6 +274,7 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
             });
             setVideoEnabled(false);
         } else {
+            if (!navigator.mediaDevices?.getUserMedia) return;
             try {
                 const newStream = await navigator.mediaDevices.getUserMedia({ video: true });
                 const newTrack = newStream.getVideoTracks()[0];

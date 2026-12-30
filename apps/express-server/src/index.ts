@@ -1,9 +1,11 @@
+import dns from "dns";
 import express from "express";
 import { createClient } from "redis";
 import cors from 'cors'
 import dotenv from 'dotenv';
 import { executeCode } from "./executor";
 
+dns.setDefaultResultOrder("ipv4first");
 dotenv.config();
 
 const app = express();

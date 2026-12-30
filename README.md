@@ -102,7 +102,7 @@ sequenceDiagram
 
 **Whiteboard.** Two stacked canvases keep the local in-progress stroke separate from committed drawing. A completed stroke is broadcast once on pointer release; cursor coordinates are throttled to one update per 50 ms. The board is saved to browser `localStorage` after a one-second debounce. This is local recovery rather than shared persistence.
 
-**AI.** If `GEMINI_API_KEY` is present, an `ask_ai` event sends the selected code and prompt to `gemini-2.5-flash-lite`; streamed chunks return through the room channel. Without the key, the server returns a configuration error to the room.
+**AI.** If `GEMINI_API_KEY` is present, an `ask_ai` event sends the selected code and prompt to `gemini-3.5-flash-lite`; streamed chunks return through the room channel. Without the key, the server returns a configuration error to the room.
 
 ### Docker execution
 

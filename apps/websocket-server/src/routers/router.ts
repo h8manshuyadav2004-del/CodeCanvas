@@ -192,7 +192,7 @@ const requestRouter: Record<string, MessageHandler> = {
         }
 
         try {
-            const model = genAI.getGenerativeModel({ model: "gemini-2.5-flash-lite" });
+            const model = genAI.getGenerativeModel({ model: "gemini-3.5-flash-lite" });
             const prompt = `You are a legendary, expert Senior Software Engineer and AI Pair Programmer. 
 Respond to the following request precisely, concisely, and with accurate markdown code snippets.
 
