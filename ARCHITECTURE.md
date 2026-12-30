@@ -71,25 +71,25 @@ This is a transient collaboration system, not a durable workspace service: the r
 ```mermaid
 flowchart TB
   subgraph Browsers
-    A[Participant A]
-    B[Participant B]
-    A <-->|WebRTC media: mesh peer connection| B
+    A["Participant A"]
+    B["Participant B"]
+    A <-->|"WebRTC P2P media"| B
   end
 
-  A -->|HTTP POST /submit| API[Express server :3000]
-  A <-->|JSON WebSocket :5000| RT[Realtime server]
-  A <-->|Yjs WebSocket :5001| YJS[Yjs server]
-  B <-->|JSON WebSocket :5000| RT
-  B <-->|Yjs WebSocket :5001| YJS
+  A -->|"HTTP POST /submit"| API["Express server :3000"]
+  A <-->|"JSON WebSocket :5000"| RT["Realtime server :5000"]
+  A <-->|"Yjs WebSocket /yjs"| RT
+  B <-->|"JSON WebSocket :5000"| RT
+  B <-->|"Yjs WebSocket /yjs"| RT
 
-  API -->|LPUSH problems| Redis[(Redis)]
-  Worker[Worker] -->|BRPOP problems| Redis
-  Worker -->|PUBLISH roomId: result| Redis
-  RT <-->|PUBLISH / SUBSCRIBE roomId| Redis
-  RT <-->|HSET/HGETALL/HDEL room users| Redis
-  Worker -->|Docker CLI over DOCKER_HOST| DinD[Docker-in-Docker daemon]
-  DinD -->|docker run| Runtime[Ephemeral language container]
-  RT -. optional streamed requests .-> Gemini[Google Gemini API]
+  API -->|"LPUSH problems (docker mode)"| Redis[("Redis")]
+  API -.->|"JDoodle / Wandbox (api mode)"| Ext["External Compiler APIs"]
+  Worker["Worker"] -->|"BRPOP problems"| Redis
+  Worker -->|"PUBLISH roomId result"| Redis
+  RT <-->|"Pub/Sub and Redis state"| Redis
+  Worker -->|"Docker CLI via DOCKER_HOST"| DinD["Docker-in-Docker daemon"]
+  DinD -->|"docker run"| Runtime["Ephemeral language container"]
+  RT -.->|"AI stream (gemini-3.5-flash-lite)"| Gemini["Google Gemini API"]
 ```
 
 ### Component communication
@@ -97,8 +97,8 @@ flowchart TB
 | Source          | Destination     | Transport              | Purpose                                                                                             |
 | --------------- | --------------- | ---------------------- | --------------------------------------------------------------------------------------------------- |
 | Browser         | Express         | HTTP JSON              | Submit `{ code, language, roomId, input }` to `POST /submit`.                                       |
-| Browser         | Realtime server | WebSocket JSON         | Room assignment, presence, UI synchronization, chat, whiteboard, WebRTC signaling, and AI requests. |
-| Browser         | Yjs server      | Yjs WebSocket protocol | CRDT updates and awareness for the Monaco document.                                                 |
+| Browser         | Realtime server | WebSocket JSON         | Room assignment, presence, `ownerId`, kick/leave, UI sync, chat, whiteboard, WebRTC signaling, `media_state`, and AI requests. |
+| Browser         | Yjs path (`/yjs`) | Yjs WebSocket protocol | CRDT updates and awareness for the Monaco document (same port `5000` via path-based `upgrade`). |
 | Express         | Redis           | Redis List             | Pushes serialized submissions to `problems`.                                                        |
 | Worker          | Redis           | Redis List and Pub/Sub | Blocks for jobs, then publishes output to the room channel.                                         |
 | Realtime server | Redis           | Redis Hash and Pub/Sub | Stores user names per room and fans room events out to local sockets.                               |
@@ -140,9 +140,10 @@ The checked-in Compose topology exposes API, realtime, Yjs, and Redis ports dire
 | --------------------------------------------- | ------------------------------------------------------------------------------------------------------------------------------------ |
 | `apps/frontend`                               | Browser UI. Vite serves/builds the SPA; React owns presentation and local interaction state.                                         |
 | `apps/frontend/src/components/ui`             | Reusable local UI primitives (buttons, dialogs, tabs, avatars, and related styling helpers); they do not introduce backend behavior. |
-| `apps/express-server/src/index.ts`            | The only HTTP API implementation: root response and submission enqueueing.                                                           |
-| `apps/websocket-server/src/index.ts`          | Creates the JSON WebSocket server on configurable `PORT` and the Yjs WebSocket server on fixed port `5001`.                          |
-| `apps/websocket-server/src/routers/router.ts` | Maps JSON message types to Redis-published broadcast/direct events and optional Gemini streaming.                                    |
+| `apps/express-server/src/index.ts`            | HTTP API: `GET /`, `GET /health`, and `POST /submit` (queues on Redis in `docker` mode or runs `executor.ts` in `api` mode).        |
+| `apps/express-server/src/executor.ts`         | External API runner (`EXECUTION_MODE=api`): JDoodle primary with automatic Wandbox fallback and `AbortSignal.timeout`.               |
+| `apps/websocket-server/src/index.ts`          | Single-port HTTP/WS server (`PORT` or `5000`): routes `/yjs` to `yjsWss` and all other WS upgrades to JSON `wss`; serves `/health`. |
+| `apps/websocket-server/src/routers/router.ts` | Maps JSON message types to Redis Pub/Sub events, owner/kick/leave, whiteboard history, media state, and Gemini streaming.            |
 | `apps/worker/src/index.ts`                    | Stages source/input, chooses a runtime command, starts Docker, publishes output, and removes temporary files.                        |
 | `apps/*/Dockerfile`                           | Builds Node services; API and realtime use two stages, while the worker also installs the Docker CLI.                                |
 | `docker-compose.yml`                          | Runs `redis`, API, realtime, `dind`, and worker on Compose's default network.                                                        |
@@ -164,7 +165,7 @@ The checked-in Compose topology exposes API, realtime, Yjs, and Redis ports dire
 | `/code/:roomId` | `CodeEditor` through `ProtectedRouter` | Main workspace; requires in-memory user state.       |
 | `*`             | `NotFound`                             | Fallback page.                                       |
 
-`ProtectedRouter` only checks Recoil's `user.id` and `user.roomId`; it is a client-side navigation guard, not authentication. A page refresh resets that state and redirects to the room-entry path.
+`ProtectedRouter` reads Recoil's `user.id`/`user.roomId` and falls back to `sessionStorage` (`codecanvas_session`) on page refresh so users stay in their room and auto-reconnect their WebSocket. Clicking **Exit room** (in the Settings dropdown) clears `sessionStorage` and sends `leave_room`.
 
 ### State management
 
@@ -183,12 +184,12 @@ On Monaco mount, `CodeEditor` creates a `Y.Doc`, obtains `doc.getText('monaco')`
 
 ```mermaid
 flowchart LR
-  M[Monaco editor model] <--> B[MonacoBinding]
-  B <--> T[Y.Text: monaco]
-  T <--> D[Y.Doc]
-  D <--> P[WebsocketProvider]
-  P <--> S[Yjs WebSocket server :5001]
-  S <--> P2[Other participant provider]
+  M["Monaco editor model"] <--> B["MonacoBinding"]
+  B <--> T["Y.Text monaco"]
+  T <--> D["Y.Doc"]
+  D <--> P["WebsocketProvider"]
+  P <--> S["Yjs WebSocket path /yjs (:5000)"]
+  S <--> P2["Other participant provider"]
 ```
 
 The document text is CRDT-synchronized by Yjs. A local observer writes the current text into `localStorage` as `synccode_{roomId}` after 1.5 seconds of inactivity, but the implementation does not read that key back to restore the editor and does not configure server persistence.
@@ -198,7 +199,7 @@ The document text is CRDT-synchronized by Yjs. A local observer writes the curre
 - `handleSubmit` posts the editor value, selected language, room ID, and standard input to `${VITE_PRIMARY_BACKEND_URL}/submit`.
 - The join screen creates `new WebSocket(`${VITE_WS_URL}?roomId=...&id=...&name=...`)` and waits for the `roomId` response before routing into the workspace.
 - Workspace state uses the JSON socket to request users/current state, synchronize input/language/button state, send chat and whiteboard events, and perform WebRTC signaling.
-- `VITE_YJS_WEBSOCKET_URL` chooses the Yjs endpoint. If absent, the fallback is `ws://<current hostname>:5001`.
+- `VITE_YJS_WEBSOCKET_URL` chooses the Yjs endpoint. If absent, it derives `<VITE_WS_URL>/yjs` or `ws(s)://<current hostname>:5000/yjs`.
 
 ### Whiteboard design
 
@@ -206,21 +207,21 @@ The whiteboard preserves the useful properties of the original whiteboard archit
 
 ```mermaid
 flowchart TB
-  E[Pointer down / move / up] --> O[Overlay canvas]
-  E -->|on move, ≤ 1 / 50 ms| C[whiteboard_cursor event]
-  O -->|pointer up| S[Complete Stroke]
-  S --> M[Main canvas]
-  S -->|one event per stroke| W[whiteboard_stroke]
-  S -->|1 s debounce| L[(localStorage data URL)]
-  W --> R[Realtime server → Redis Pub/Sub]
-  R --> RC[Remote main canvas]
+  E["Pointer down / move / up"] --> O["Overlay canvas"]
+  E -->|"on move, max 1 per 50 ms"| C["whiteboard_cursor event"]
+  O -->|"pointer up"| S["Complete Stroke"]
+  S --> M["Main canvas"]
+  S -->|"one event per stroke"| W["whiteboard_stroke"]
+  S -->|"1 s debounce"| L[("localStorage data URL")]
+  W --> R["Realtime server to Redis List + Pub/Sub"]
+  R --> RC["Remote main canvas"]
 ```
 
-Two 1600×900 stacked canvases are used. The upper overlay receives pointer/touch events and is cleared/redrawn while the current stroke changes; the lower canvas holds committed local and remote strokes. A completed `Stroke` contains points, line width, tool, author, and timestamp. Remote rendering calls the same stroke renderer. Cursor messages are throttled to 50 ms and remote cursors are removed after three seconds of inactivity. The eraser is a stroke drawn in the board background color (`#0b1020`); it is not geometric deletion or undo.
+Two 1600×900 stacked canvases are used (kept mounted even while viewing the Editor tab so remote strokes are never missed). A completed `Stroke` contains points, line width, tool, author, optional `color`, and timestamp. The server appends each stroke to Redis (`room:{roomId}:strokes`) and replays `whiteboard_history` on join/refresh. Cursor messages are throttled to 50 ms (20 updates/sec) and expire after three seconds. The toolbar provides 6 preset colors (default pen width `2`) and a background-color eraser (`#1e1e1e`, range `10–100`) with a dynamically scaled square cursor overlay.
 
 ### WebRTC
 
-`useWebRTC` requests audio/video on mount, maintains a peer connection per other connected user, and exchanges WebRTC messages over the JSON WebSocket. It uses Google's public STUN endpoints and a perfect-negotiation-style collision strategy: the lexicographically greater user ID behaves as the polite peer. Tracks are added/removed when mic or camera is toggled. There is no configured TURN server or media SFU.
+`useWebRTC` attempts `{ video, audio }`, falling back to `{ audio }` or `{ video }` if a device is missing or locked. It buffers early ICE candidates until `setRemoteDescription` completes, cleans up disconnected peer connections, and broadcasts `media_state` (`micEnabled`, `videoEnabled`) over the JSON WebSocket so remote tiles in the collapsible `VideoStrip` immediately hide frozen last video frames and show an avatar fallback (plus muted-mic badges). Remote audio plays continuously through always-mounted `<audio>` elements even when the strip is collapsed. It uses Google's public STUN endpoints and polite/impolite negotiation; there is no configured TURN server or media SFU.
 
 ---
 
@@ -233,18 +234,20 @@ The Express service enables JSON parsing and unrestricted `cors()`. It connects 
 | Endpoint       | Behavior                                                                                                                                                                       |
 | -------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
 | `GET /`        | Returns `Hello World!`.                                                                                                                                                        |
-| `POST /submit` | Reads `code`, `language`, `roomId`, and `input`; generates `submission-{timestamp}-{roomId}`; `LPUSH`es a serialized submission to `problems`; returns success or a 500 error. |
+| `GET /health`  | Returns `200 { ok: true, mode: "api" \| "docker" }`.                                                                                                                           |
+| `POST /submit` | In `docker` mode (default): `LPUSH`es serialized submission to `problems`. In `api` mode (`EXECUTION_MODE=api`): responds `200`, calls JDoodle (Wandbox fallback), and `PUBLISH`es output to `roomId`. |
 
 It does not run code, query execution status, authenticate callers, validate the submission schema, or persist submissions outside Redis.
 
 ### Realtime and WebSocket server
 
-The realtime process opens two independent HTTP/WebSocket servers:
+The realtime process opens **one** HTTP server on `PORT` (default `5000`) serving both endpoints with `{ noServer: true }` path-based `upgrade` routing, plus `GET /` and `GET /health`:
 
-| Port             | Server                                | Responsibility                                                                                               |
-| ---------------- | ------------------------------------- | ------------------------------------------------------------------------------------------------------------ |
-| `PORT` or `5000` | Custom `ws` server                    | Room assignment, in-memory local socket lists, Redis-backed presence, message routing, and Gemini streaming. |
-| `5001`           | `y-websocket` via `setupWSConnection` | Yjs protocol endpoint.                                                                                       |
+| Route | Handler | Responsibility |
+| --- | --- | --- |
+| `GET /`, `GET /health` | HTTP handler | Returns `200 { ok: true }` for platform health checks. |
+| `upgrade /yjs` or `/yjs/*` | `yjsWss` (`setupWSConnection`) | Strips `/yjs` prefix and runs the Yjs CRDT protocol endpoint. |
+| All other WS upgrades | Custom `ws` server | Room assignment, ownership (`room:{roomId}:owner`), kick/leave, Redis presence, message routing, and Gemini streaming. |
 
 On a JSON socket connection, `roomId`, `id`, and `name` are parsed from the query string. If this process has no local `rooms[roomId]` array, it creates one (and generates an ID if no room ID was supplied), then sends a `roomId` message. It records the socket locally and, when ID/name are supplied, writes `userId → name` to Redis. The server publishes an updated user list and subscribes to the room's Redis channel while it has local members.
 
@@ -328,13 +331,13 @@ sequenceDiagram
   S-->>O: users array
 ```
 
-On close, the server removes the socket from its local array, `HDEL`s the user, publishes a refreshed list, and unsubscribes/deletes its local room when its local array becomes empty. The Hash is shared across Redis clients but has no TTL. Room membership has no authorization layer.
+On close, the server removes only that socket (`user.ws !== ws`) so a refreshed replacement socket is not dropped, `HDEL`s the user from `room:{roomId}:users` and `room:{roomId}:media` if no other socket holds that `userId`, publishes a refreshed `users` list including `ownerId`, and unsubscribes/deletes its local room when empty. On explicit `leave_room` (clicking **Exit room**), if the owner leaves, ownership transfers to the next remaining participant. Only the verified `ownerId` can execute `kick_user` (server-side check).
 
 ### Collaboration planes
 
 | Concern                        | Path                                                            | Notes                                                                                                                               |
 | ------------------------------ | --------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------- |
-| Code text and editor awareness | Browser ↔ Yjs `:5001`                                          | A Yjs room has the same room ID; no custom JSON `code` event is needed for normal editing.                                          |
+| Code text and editor awareness | Browser ↔ Yjs `:5000/yjs`                                      | A Yjs room has the same room ID; no custom JSON `code` event is needed for normal editing.                                          |
 | Presence                       | Browser → JSON WS → Redis Hash/Pub/Sub → JSON WS                | `users` events carry `{ id, name }` lists.                                                                                          |
 | Input, language, run button    | Browser → JSON WS → Redis Pub/Sub → JSON WS                     | Broadcast excludes the initiating user.                                                                                             |
 | Initial non-document state     | New browser → `requestForAllData` → another browser → `allData` | Direct relay of language/input/run-state; output is sent by the client but not retained by the server's forwarded `allData` object. |
@@ -364,23 +367,23 @@ The subscriber applies the envelope locally: a broadcast excludes `excludeUserId
 
 ```mermaid
 flowchart TB
-  subgraph Compose default network
-    Redis[redis:alpine]
-    API[express-server]
-    WS[websocket-server]
-    Worker[worker]
-    DinD[dind: privileged]
+  subgraph ComposeNetwork["Compose default network"]
+    Redis["redis:alpine"]
+    API["express-server"]
+    WS["websocket-server"]
+    Worker["worker"]
+    DinD["dind (privileged)"]
     API --- Redis
     WS --- Redis
     Worker --- Redis
-    Worker -->|tcp://dind:2375| DinD
+    Worker -->|"tcp://dind:2375"| DinD
   end
-  Host -->|3000| API
-  Host -->|5000, 5001| WS
-  Host -->|6379| Redis
-  Worker <-->|code-data mounted at /tmp| CodeData[(code-data)]
-  DinD <-->|code-data mounted at /tmp| CodeData
-  DinD <-->|/var/lib/docker| Cache[(dind-storage)]
+  Host["Host"] -->|"3000"| API
+  Host -->|"5000 (/ and /yjs)"| WS
+  Host -->|"6379"| Redis
+  Worker <-->|"mounted at /tmp"| CodeData[("code-data")]
+  DinD <-->|"mounted at /tmp"| CodeData
+  DinD <-->|"/var/lib/docker"| Cache[("dind-storage")]
 ```
 
 Compose defines no explicit custom network, so Docker Compose creates and uses its default project network. Service names such as `redis` and `dind` resolve on that network.
@@ -389,7 +392,7 @@ Compose defines no explicit custom network, so Docker Compose creates and uses i
 | ------------------ | ---------------------------------- | --------------- | ------------------------------------------------------------------------------------------------------- |
 | `redis`            | `redis:alpine`                     | `6379`          | No custom Redis configuration.                                                                          |
 | `express-server`   | `apps/express-server/Dockerfile`   | `3000`          | `REDIS_URL=redis://redis:6379`, `PORT=3000`.                                                            |
-| `websocket-server` | `apps/websocket-server/Dockerfile` | `5000`, `5001`  | Redis URL, `PORT=5000`, optional Gemini key injected from `GeminiAPI`.                                  |
+| `websocket-server` | `apps/websocket-server/Dockerfile` | `5000`          | Single-port JSON WS + Yjs (`/yjs`), Redis URL, `PORT=5000`, optional Gemini key (`GeminiAPI`), Node 22 Alpine. |
 | `dind`             | root `dind.Dockerfile`             | none            | `privileged: true`, no Docker TLS certificate directory, volumes for source staging and daemon storage. |
 | `worker`           | `apps/worker/Dockerfile`           | none            | Redis URL, `DOCKER_HOST=tcp://dind:2375`, source staging volume.                                        |
 
@@ -413,18 +416,23 @@ Each runtime command sets `--network none`, `--memory="512m"`, `--cpus="0.5"`, a
 
 ```mermaid
 flowchart LR
-  API[Express] -->|LPUSH| Q[[List: problems]]
-  Q -->|BRPOP| W[Worker]
-  W -->|PUBLISH raw output| CH((Channel: roomId))
-  RT[Realtime server] <-->|PUBLISH / SUBSCRIBE envelopes| CH
-  RT <-->|HSET HGETALL HDEL| H{{Hash: room:{roomId}:users}}
+  API["Express"] -->|"LPUSH"| Q[["List: problems"]]
+  Q -->|"BRPOP"| W["Worker"]
+  W -->|"PUBLISH raw output"| CH(("Channel: roomId"))
+  RT["Realtime server"] <-->|"PUBLISH / SUBSCRIBE envelopes"| CH
+  RT <-->|"HSET / HGETALL / HDEL"| H[("Hash: room users & media")]
+  RT <-->|"RPUSH / LRANGE / DEL"| S[("List: room strokes")]
+  RT <-->|"SET NX / GET"| O[("String: room owner")]
 ```
 
 | Redis primitive | Key shape             | Writer(s)               | Reader(s)                   | Meaning                                                                           |
 | --------------- | --------------------- | ----------------------- | --------------------------- | --------------------------------------------------------------------------------- |
-| List            | `problems`            | Express                 | Worker                      | Global submission queue. `LPUSH` plus `BRPOP` gives FIFO behavior for these ends. |
-| Pub/Sub channel | `{roomId}`            | Worker, realtime server | Realtime server subscribers | Execution output and room event envelopes. Pub/Sub is not retained.               |
+| List            | `problems`            | Express                 | Worker                      | Global submission queue (`docker` mode). `LPUSH` + `BRPOP` gives FIFO ordering.   |
+| Pub/Sub channel | `{roomId}`            | Express, Worker, WS     | Realtime server subscribers | Execution output and room event envelopes. Pub/Sub is not retained.               |
 | Hash            | `room:{roomId}:users` | Realtime server         | Realtime server             | User-ID-to-name presence mapping.                                                 |
+| Hash            | `room:{roomId}:media` | Realtime server         | Realtime server             | Per-user `{ micEnabled, videoEnabled }` state for instant camera-off fallback.    |
+| String          | `room:{roomId}:owner` | Realtime server         | Realtime server             | Authoritative room owner ID (`SET NX` preserves across refresh).                  |
+| List            | `room:{roomId}:strokes` | Realtime server       | Realtime server             | Serialized whiteboard stroke history replayed on join/refresh.                    |
 
 Redis does not hold a formal Room object, code document, chat log, whiteboard bitmap, execution record, or access control record. A room exists as a combination of a channel name, an optional presence Hash, local server socket arrays, and a Yjs room name.
 
@@ -511,10 +519,15 @@ The server initially responds with `{ type: 'roomId', roomId, isNewRoom, message
 | `webrtc_answer`        | `targetUserId`, `answer`                                                 | Direct                                    | Sent by `useWebRTC`.                                                             |
 | `webrtc_ice_candidate` | `targetUserId`, `candidate`                                              | Direct                                    | Sent by `useWebRTC`.                                                             |
 | `chat_message`         | `text`, optional `imageUrl`, `senderName`, `timestamp`                   | Broadcast excluding sender                | Sent by chat and by the AI-action intent.                                        |
-| `whiteboard_stroke`    | `stroke`                                                                 | Broadcast excluding sender                | Sent after a completed local stroke.                                             |
-| `whiteboard_clear`     | none                                                                     | Broadcast excluding sender                | Sent on clear.                                                                   |
+| `whiteboard_stroke`    | `stroke`                                                                 | Store in Redis + broadcast                | Sent after a completed local stroke.                                             |
+| `whiteboard_clear`     | none                                                                     | Clear Redis + broadcast                   | Sent on clear.                                                                   |
 | `whiteboard_cursor`    | `x`, `y`, `username`                                                     | Broadcast excluding sender                | Sent at most every 50 ms while the pointer moves.                                |
-| `ask_ai`               | `messageId`, `prompt`, `code`, `language`                                | Server invokes Gemini; streamed broadcast | Sent for a selected-code action.                                                 |
+| `request_whiteboard_history` | none                                                               | Direct `whiteboard_history`               | Sent on connect/refresh to replay saved strokes.                                 |
+| `media_state`          | `micEnabled`, `videoEnabled`                                             | Store in Redis + broadcast                | Syncs camera-off and muted-mic state to remote tiles.                            |
+| `request_media_states` | none                                                                     | Direct `media_states`                     | Requests current remote media state snapshot.                                    |
+| `kick_user`            | `targetUserId`                                                           | Owner-verified direct `kicked` + close    | Removes a collaborator (server verifies `userId === ownerId`).                   |
+| `leave_room`           | none                                                                     | Remove user + transfer ownership          | Sent on explicit **Exit room**.                                                  |
+| `ask_ai`               | `messageId`, `prompt`, `code`, `language`                                | Server invokes Gemini; streamed broadcast | Sent for selected-code actions (`gemini-3.5-flash-lite` + non-stream fallback).  |
 
 ### Server → client messages
 
@@ -601,7 +614,7 @@ The frontend requires browser-facing URLs:
 ```env
 VITE_PRIMARY_BACKEND_URL=http://localhost:3000
 VITE_WS_URL=ws://localhost:5000
-VITE_YJS_WEBSOCKET_URL=ws://localhost:5001
+VITE_YJS_WEBSOCKET_URL=ws://localhost:5000/yjs
 ```
 
 Backend services use `REDIS_URL` (normally `redis://localhost:6379` when not running in Compose). Express optionally uses `PORT`, the realtime service optionally uses `PORT`, and the realtime service optionally uses `GEMINI_API_KEY`. The root `npm run dev` invokes Turborepo; backend workspace `dev` scripts build once and start Node, while Vite provides the frontend development server.
@@ -616,21 +629,20 @@ An EC2 deployment is described in `deployment_guide.md`, but no Nginx configurat
 
 ```mermaid
 flowchart LR
-  Browser -->|HTTPS / WSS| N[Nginx :443]
-  N -->|HTTP| A[Express :3000]
-  N -->|WS upstream + Upgrade| W[Realtime :5000]
-  N -->|WS upstream + Upgrade| Y[Yjs :5001]
+  Browser["Browser"] -->|"HTTPS / WSS"| N["Nginx :443"]
+  N -->|"HTTP"| A["Express :3000"]
+  N -->|"WS + Upgrade"| W["Realtime + Yjs :5000"]
 ```
 
-Because the current API and each WebSocket server accept traffic at `/`, distinct hostnames are the simplest unambiguous proxy arrangement:
+Both JSON WebSockets (`/`) and Yjs (`/yjs/`) are served by the single `websocket-server` process on port `5000`:
 
-| Public hostname | Upstream                                     | Frontend value                                |
-| --------------- | -------------------------------------------- | --------------------------------------------- |
-| `api.<host>`    | `http://127.0.0.1:3000`                      | `VITE_PRIMARY_BACKEND_URL=https://api.<host>` |
-| `ws.<host>`     | `http://127.0.0.1:5000` with Upgrade headers | `VITE_WS_URL=wss://ws.<host>`                 |
-| `yjs.<host>`    | `http://127.0.0.1:5001` with Upgrade headers | `VITE_YJS_WEBSOCKET_URL=wss://yjs.<host>`     |
+| Public hostname | Upstream                                         | Frontend value                                |
+| --------------- | ------------------------------------------------ | --------------------------------------------- |
+| `api.<host>`    | `http://127.0.0.1:3000`                          | `VITE_PRIMARY_BACKEND_URL=https://api.<host>` |
+| `ws.<host>`     | `http://127.0.0.1:5000` with Upgrade headers     | `VITE_WS_URL=wss://ws.<host>`                 |
+| `ws.<host>/yjs` | `http://127.0.0.1:5000/yjs/` with Upgrade headers | `VITE_YJS_WEBSOCKET_URL=wss://ws.<host>/yjs`  |
 
-Nginx must set `proxy_http_version 1.1`, `Upgrade`, and `Connection: upgrade` for both WebSocket upstreams. Restrict EC2 inbound access to SSH administration, HTTP for certificate issuance/redirect, and HTTPS; keep Redis, 3000, 5000, and 5001 private.
+Nginx must set `proxy_http_version 1.1`, `Upgrade`, and `Connection: upgrade` for the WebSocket upstream. Restrict EC2 inbound access to SSH, HTTP (`80`), and HTTPS (`443`); keep Redis, `3000`, and `5000` private.
 
 ### HTTPS with Certbot and nip.io
 
@@ -638,9 +650,15 @@ Certbot/Let's Encrypt can issue certificates for DNS names whose public A record
 
 For a production domain, configure DNS first, obtain/renew certificates with Certbot, and direct Nginx to the generated certificate paths. This TLS/proxy architecture is deployment guidance, not an implemented service in `docker-compose.yml`.
 
-### Vercel frontend
+### Vercel frontend + Render backend (`EXECUTION_MODE=api`)
 
-The repository contains a Vite frontend but no `vercel.json`. It can be deployed as a static Vite build with `apps/frontend` as the project root and `npm run build` as its build command. Configure the three public `VITE_*` values at build time. When Vercel serves HTTPS, all browser-facing backend endpoints must use HTTPS/WSS to avoid mixed-content failures.
+The live deployment hosts the static Vite frontend on **Vercel** (`apps/frontend/vercel.json` handles SPA rewrites for `/:roomId` and `/code/:roomId`) and the backend on **Render Free Tier** via [render.yaml](render.yaml):
+
+- `codecanvas-redis`: Free Render Key Value instance (`ipAllowList: []`).
+- `codecanvas-api`: `apps/express-server` with `EXECUTION_MODE=api` — runs code via **JDoodle** (`nodejs`, `python3`, `cpp17`, `go`) with automatic **Wandbox** fallback (`nodejs-head`, `cpython-head`, `gcc-head`, `go-head`) instead of privileged DinD.
+- `codecanvas-ws`: `apps/websocket-server` serving both JSON WebSockets and Yjs (`/yjs`) on one port (`$PORT`).
+
+This keeps **Docker-in-Docker** intact on the same codebase for local/EC2 (`EXECUTION_MODE` unset/`docker`) while enabling a free live demo on Render + Vercel.
 
 ### Deployment flow
 
