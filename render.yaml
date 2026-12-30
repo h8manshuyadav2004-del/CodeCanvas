@@ -1,0 +1,65 @@
+services:
+  - type: keyvalue
+    name: codecanvas-redis
+    plan: free
+    ipAllowList: []
+
+  - type: web
+    name: codecanvas-api
+    runtime: docker
+    plan: free
+    branch: render-deploy
+    dockerfilePath: ./apps/express-server/Dockerfile
+    dockerContext: ./apps/express-server
+    healthCheckPath: /health
+    envVars:
+      - key: EXECUTION_MODE
+        value: api
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: codecanvas-redis
+          property: connectionString
+      - key: JDOODLE_CLIENT_ID
+        sync: false
+      - key: JDOODLE_CLIENT_SECRET
+        sync: false
+
+  - type: web
+    name: codecanvas-ws
+    runtime: docker
+    plan: free
+    branch: render-deploy
+    dockerfilePath: ./apps/websocket-server/Dockerfile
+    dockerContext: ./apps/websocket-server
+    healthCheckPath: /health
+    envVars:
+      - key: REDIS_URL
+        fromService:
+          type: keyvalue
+          name: codecanvas-redis
+          property: connectionString
+      - key: GEMINI_API_KEY
+        sync: false
+
+  - type: web
+    name: codecanvas-frontend
+    runtime: static
+    branch: render-deploy
+    rootDir: apps/frontend
+    buildCommand: npm install && npm run build
+    staticPublishPath: dist
+    envVars:
+      - key: NODE_VERSION
+        value: "22"
+      # Changing any VITE_* variable requires triggering a Static Site rebuild on Render
+      - key: VITE_PRIMARY_BACKEND_URL
+        sync: false
+      - key: VITE_WS_URL
+        sync: false
+      - key: VITE_YJS_WEBSOCKET_URL
+        sync: false
+    routes:
+      - type: rewrite
+        source: /*
+        destination: /index.html

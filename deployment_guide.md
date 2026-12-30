@@ -6,7 +6,7 @@ This is a comprehensive, step-by-step guide to deploying your Turbo Repo project
 
 *   **Frontend**: React + Vite application (deployed on Vercel).
 *   **Express Server**: Handles REST API requests on port `3000` (deployed on AWS EC2).
-*   **WebSocket Server**: Handles WebSockets on port `5000` and YJS sync on port `5001` (deployed on AWS EC2).
+*   **WebSocket Server**: Handles JSON WebSockets and YJS sync (`/yjs`) on port `5000` (deployed on AWS EC2).
 *   **Worker**: Background service processing jobs from Redis (deployed on AWS EC2).
 *   **Redis**: Shared memory database used for pub/sub and queues (deployed on AWS EC2 or ElastiCache).
 
@@ -79,7 +79,6 @@ Since your backend consists of multiple Node.js applications and Redis, deployin
           context: ./apps/websocket-server
         ports:
           - "5000:5000"
-          - "5001:5001"
         environment:
           - REDIS_URL=redis://redis:6379
           - PORT=5000
@@ -115,11 +114,10 @@ Your EC2 instance firewall needs to allow traffic to the specific ports your app
 2. Click the **Security** tab, then click the associated Security Group.
 3. Edit **Inbound Rules** and add the following Custom TCP rules:
    - Port `3000` (Anywhere IPv4 - `0.0.0.0/0`) -> Express API
-   - Port `5000` (Anywhere IPv4 - `0.0.0.0/0`) -> WebSocket Connection
-   - Port `5001` (Anywhere IPv4 - `0.0.0.0/0`) -> YJS WebSocket Connection
+   - Port `5000` (Anywhere IPv4 - `0.0.0.0/0`) -> WebSocket & YJS Connection (`/yjs`)
 
 > [!TIP]
-> For production, it's highly recommended to set up a reverse proxy (like Nginx or Caddy) to route traffic through ports 80/443 with SSL/TLS certificates, rather than exposing ports 3000, 5000, and 5001 directly.
+> For production, it's highly recommended to set up a reverse proxy (like Nginx or Caddy) to route traffic through ports 80/443 with SSL/TLS certificates, rather than exposing ports 3000 and 5000 directly.
 
 ---
 
@@ -134,7 +132,7 @@ In your `apps/frontend/.env` (or whatever mechanism you use), you will need to p
 
 - API URL: `http://<EC2_PUBLIC_IP>:3000`
 - WS URL: `ws://<EC2_PUBLIC_IP>:5000`
-- YJS WS URL: `ws://<EC2_PUBLIC_IP>:5001`
+- YJS WS URL: `ws://<EC2_PUBLIC_IP>:5000/yjs`
 
 ### Step 2.2: Deploy via Vercel Dashboard
 
@@ -194,7 +192,7 @@ sudo certbot --nginx -d yourdomain.com
 
 ### 2. Nginx — Acts as the Single Entry Point (Reverse Proxy)
 
-Instead of exposing raw ports `3000`, `5000`, `5001` to the internet, **Nginx sits in front** and routes via URL paths:
+Instead of exposing raw ports `3000` and `5000` to the internet, **Nginx sits in front** and routes via URL paths:
 
 ```
 Browser (HTTPS/WSS)
@@ -204,7 +202,7 @@ Browser (HTTPS/WSS)
         │
         ├── /api/*   ──────► Express Server  (Port 3000)
         ├── /ws/*    ──────► WebSocket Server (Port 5000)
-        └── /yjs/*   ──────► Yjs WS Server   (Port 5001)
+        └── /yjs/*   ──────► Yjs WS Path     (Port 5000/yjs/)
 ```
 
 **Nginx config looks like this:**
@@ -231,9 +229,9 @@ server {
         proxy_set_header Connection "upgrade";  # ← critical for WS upgrade
     }
 
-    # Yjs CRDT Sync → Yjs Server (port 5001)
+    # Yjs CRDT Sync → Yjs Path on WS Server (port 5000)
     location /yjs/ {
-        proxy_pass http://localhost:5001/;
+        proxy_pass http://localhost:5000/yjs/;
         proxy_http_version 1.1;
         proxy_set_header Upgrade $http_upgrade;
         proxy_set_header Connection "upgrade";
@@ -269,5 +267,5 @@ This is why `ws://` becomes `wss://` — Nginx handles the TLS layer, then inter
 |---|---|
 | **Certbot** | Gets free SSL cert from Let's Encrypt, auto-renews it |
 | **Nginx** | Terminates SSL, routes `https://` → internal ports, upgrades `wss://` connections |
-| **EC2 Security Group** | Only ports `80` & `443` open publicly (not 3000/5000/5001) |
+| **EC2 Security Group** | Only ports `80` & `443` open publicly (not 3000/5000) |
 | **Docker containers** | Only listen on `localhost` — never exposed directly to internet |

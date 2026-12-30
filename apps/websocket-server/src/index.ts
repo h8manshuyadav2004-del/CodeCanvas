@@ -1,7 +1,6 @@
 import http from "http"
 import { WebSocketServer } from "ws"
 import { createClient } from "redis"
-import { error } from "console";
 import requestRouter from "./routers/router";
 import dotenv from "dotenv";
 const { str10_36 } = require('hyperdyperid/lib/str10_36');
@@ -9,13 +8,29 @@ const { setupWSConnection } = require('y-websocket/bin/utils');
 
 dotenv.config();
 
-const server = http.createServer();
-const wss = new WebSocketServer({ server });
+const server = http.createServer((req, res) => {
+    const pathname = (req.url || "/").split("?")[0];
+    if (pathname === "/health" || pathname === "/") {
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ ok: true }));
+        return;
+    }
+    res.writeHead(404);
+    res.end("Not found");
+});
+const wss = new WebSocketServer({ noServer: true });
+const yjsWss = new WebSocketServer({ noServer: true });
+
+const redisUrl = process.env.REDIS_URL;
+if (!redisUrl) {
+    console.warn("WARNING: REDIS_URL is not set; Redis clients will default to localhost.");
+}
+
 const pubSubClient = createClient({
-    url: process.env.REDIS_URL
+    url: redisUrl
 });
 const publisherClient = createClient({
-    url: process.env.REDIS_URL
+    url: redisUrl
 });
 
 const rooms: any = {};
@@ -29,7 +44,10 @@ async function start_process() {
     console.log("inside");
     pubSubClient.on("error", (err) => {
         console.log("Redis PubSub Client Error", err);
-    })
+    });
+    publisherClient.on("error", (err) => {
+        console.log("Redis Publisher Client Error", err);
+    });
 
     wss.on("connection", async (ws, req) => {
         console.log("Connection Established");
@@ -272,16 +290,31 @@ async function start_process() {
     });
     
 
-    const WS_PORT = Number(process.env.PORT) || 5000;
-    server.listen(WS_PORT, '0.0.0.0', () => {
-        console.log(`web socket server started on ${WS_PORT}`, server.address());
+    yjsWss.on("connection", setupWSConnection);
+
+    server.on("upgrade", (req, socket, head) => {
+        try {
+            const url = new URL(req.url || "/", "http://localhost");
+            if (url.pathname === "/yjs" || url.pathname.startsWith("/yjs/")) {
+                const strippedPath = url.pathname.replace(/^\/yjs/, "") || "/";
+                req.url = `${strippedPath}${url.search}`;
+                yjsWss.handleUpgrade(req, socket, head, (ws) => {
+                    yjsWss.emit("connection", ws, req);
+                });
+            } else {
+                wss.handleUpgrade(req, socket, head, (ws) => {
+                    wss.emit("connection", ws, req);
+                });
+            }
+        } catch (err) {
+            console.error("WebSocket upgrade error:", err);
+            socket.destroy();
+        }
     });
 
-    const yjsServer = http.createServer();
-    const yjsWss = new WebSocketServer({ server: yjsServer });
-    yjsWss.on("connection", setupWSConnection);
-    yjsServer.listen(5001, '0.0.0.0', () => {
-        console.log("yjs WebSocket Server started on port 5001");
+    const WS_PORT = Number(process.env.PORT) || 5000;
+    server.listen(WS_PORT, '0.0.0.0', () => {
+        console.log(`WebSocket and Yjs server started on ${WS_PORT}`, server.address());
     });
 }
 
@@ -292,7 +325,7 @@ async function main() {
         await start_process();
         console.log("Redis Client connected");
     } catch (e) {
-        console.log("Failed to connect to Redis", error);
+        console.log("Failed to connect to Redis", e);
     }
 }
 

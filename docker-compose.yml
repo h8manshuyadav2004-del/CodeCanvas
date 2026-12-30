@@ -111,7 +111,6 @@ services:
       context: ./apps/websocket-server
     ports:
       - "5000:5000"
-      - "5001:5001"
     environment:
       - REDIS_URL=redis://redis:6379
       - GEMINI_API_KEY=${GeminiAPI}

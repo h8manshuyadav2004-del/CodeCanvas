@@ -45,7 +45,7 @@ CodeCanvas combines a Monaco-based editor, conflict-free Yjs document sync, shar
 flowchart LR
   B[Browser: React + Monaco] -->|HTTPS POST /submit| API[Express API :3000]
   B <-->|WSS JSON: presence, chat, whiteboard, WebRTC signals| WS[WebSocket server :5000]
-  B <-->|WSS Yjs binary protocol| YJS[Yjs server :5001]
+  B <-->|WSS Yjs binary protocol /yjs| WS
   B <-->|WebRTC media, peer to peer| P[Other browser]
   API -->|LPUSH problems| R[(Redis)]
   W[Worker] -->|BRPOP problems| R
@@ -83,9 +83,9 @@ sequenceDiagram
 
 | Service | Role | Interfaces |
 | --- | --- | --- |
-| `apps/frontend` | React/Vite single-page app. Hosts Monaco, whiteboard, chat, and WebRTC UI. | REST to API; JSON WebSocket to `:5000`; Yjs WebSocket to `:5001`; direct WebRTC media to peers. |
-| `apps/express-server` | Accepts submissions. `POST /submit` puts a job on Redis; `GET /` returns a basic health response. | HTTP `:3000`; Redis List. |
-| `apps/websocket-server` | Creates/joins rooms, tracks presence, relays realtime events, hosts the Yjs WebSocket server, and optionally streams Gemini responses. | JSON WebSocket `:5000`; Yjs WebSocket `:5001`; Redis Pub/Sub and Hashes; Gemini API when enabled. |
+| `apps/frontend` | React/Vite single-page app. Hosts Monaco, whiteboard, chat, and WebRTC UI. | REST to API; JSON WebSocket to `:5000`; Yjs WebSocket to `:5000/yjs`; direct WebRTC media to peers. |
+| `apps/express-server` | Accepts submissions. `POST /submit` puts a job on Redis (or executes via external APIs when `EXECUTION_MODE=api`); `GET /health` reports status. | HTTP `:3000`; Redis List/PubSub. |
+| `apps/websocket-server` | Creates/joins rooms, tracks presence, relays realtime events, hosts the Yjs WebSocket path (`/yjs`), and optionally streams Gemini responses. | JSON WebSocket `:5000`; Yjs WebSocket `:5000/yjs`; Redis Pub/Sub and Hashes; Gemini API when enabled. |
 | `apps/worker` | Blocks on jobs, stages files, invokes Docker, publishes output, and deletes the staging directory. | Redis List/Pub/Sub; Docker CLI. |
 | Redis | Shared transient coordination layer. | `problems` List, room-named Pub/Sub channels, `room:{roomId}:users` Hashes. |
 | DinD | Docker daemon used by the worker in the default Compose topology. Preloads runtime images at startup. | TCP `dind:2375`; named volumes for Docker cache and staged code. |
@@ -94,7 +94,7 @@ sequenceDiagram
 
 **JSON WebSocket (`:5000`).** The frontend connects with `roomId`, user id, and name. The server stores presence in `room:{roomId}:users`, publishes updates on the room channel, and routes messages to connected clients. It carries user lists, input/language state, run-button state, output, chat, whiteboard events, and WebRTC offers, answers, and ICE candidates. Code text itself is not sent on this channel.
 
-**Yjs WebSocket (`:5001`).** On editor mount, the frontend creates a `Y.Doc` and joins a Yjs room named after the CodeCanvas room. `MonacoBinding` synchronizes the shared `Y.Text` named `monaco` with Monaco and exposes Yjs awareness for collaborators. This CRDT path is separate from JSON events so concurrent code edits converge independently of presence/chat messaging.
+**Yjs WebSocket (`:5000/yjs`).** On editor mount, the frontend creates a `Y.Doc` and joins a Yjs room named after the CodeCanvas room via `/yjs/<roomId>` on the same WebSocket server. `MonacoBinding` synchronizes the shared `Y.Text` named `monaco` with Monaco and exposes Yjs awareness for collaborators. This CRDT path is separate from JSON events so concurrent code edits converge independently of presence/chat messaging.
 
 **Redis.** Express uses `LPUSH problems`; the worker waits with `BRPOP problems`. The worker publishes result text to the room's Redis Pub/Sub channel. The realtime server subscribes to active local rooms and forwards that text as output. It also uses Redis Pub/Sub to relay JSON realtime events and a Hash for room presence. Redis has no configured persistence, expiry, or authentication in the checked-in Compose file.
 
@@ -134,7 +134,7 @@ Create these files; do not commit them.
 ```env
 VITE_PRIMARY_BACKEND_URL=http://localhost:3000
 VITE_WS_URL=ws://localhost:5000
-VITE_YJS_WEBSOCKET_URL=ws://localhost:5001
+VITE_YJS_WEBSOCKET_URL=ws://localhost:5000/yjs
 ```
 
 `apps/express-server/.env`, `apps/websocket-server/.env`, and `apps/worker/.env`
@@ -160,7 +160,7 @@ For frontend iteration in a second terminal:
 npm run dev --workspace=frontend
 ```
 
-Vite prints the local URL (normally `http://localhost:5173`). With Compose running, point the frontend environment variables at `localhost:3000`, `localhost:5000`, and `localhost:5001` as shown above.
+Vite prints the local URL (normally `http://localhost:5173`). With Compose running, point the frontend environment variables at `localhost:3000` and `localhost:5000` (with `/yjs` for Yjs) as shown above.
 
 For a fully host-native backend, start Redis and a Docker daemon reachable by the worker, then run each workspace's `npm run dev`. `npm run dev` at the repository root delegates to Turborepo; note that the backend `dev` scripts compile once and start Node rather than providing source watch mode.
 
@@ -177,9 +177,11 @@ npm run lint
 | --- | --- | --- | --- |
 | `VITE_PRIMARY_BACKEND_URL` | Frontend | Yes | Base URL for `POST /submit`, e.g. `http://localhost:3000`. Exposed in the browser at build time. |
 | `VITE_WS_URL` | Frontend | Yes | JSON realtime WebSocket endpoint, e.g. `ws://localhost:5000`. |
-| `VITE_YJS_WEBSOCKET_URL` | Frontend | No | Yjs endpoint. If absent, the app uses `ws://<current-host>:5001`. |
+| `VITE_YJS_WEBSOCKET_URL` | Frontend | No | Yjs endpoint. If absent, derives `<VITE_WS_URL>/yjs` or `ws://<current-host>:5000/yjs`. |
 | `REDIS_URL` | Express, WebSocket server, Worker | Yes | Redis URL, e.g. `redis://localhost:6379`; Compose sets `redis://redis:6379`. |
-| `PORT` | Express, WebSocket server | No | Express defaults to `3000`; realtime JSON WebSocket defaults to `5000`. The Yjs server is fixed at `5001`. |
+| `PORT` | Express, WebSocket server | No | Express defaults to `3000`; realtime WebSocket + Yjs (`/yjs`) defaults to `5000`. |
+| `EXECUTION_MODE` | Express | No | Set `api` on Render to run code via JDoodle/Wandbox instead of Docker worker. |
+| `JDOODLE_CLIENT_ID` / `JDOODLE_CLIENT_SECRET` | Express | No | JDoodle credentials used when `EXECUTION_MODE=api` (falls back to Wandbox if unset or quota reached). |
 | `GEMINI_API_KEY` | WebSocket server | No | Enables Gemini code-assistant streaming. If absent, AI requests receive an error response. |
 | `GeminiAPI` | Docker Compose host environment | No | Compose interpolation source for the WebSocket container's `GEMINI_API_KEY`. Put it in root `.env` before `docker compose up`. |
 | `DOCKER_HOST` | Worker / Docker CLI | Compose only | `tcp://dind:2375`, directing the worker to the DinD daemon. For host development, use your local Docker daemon instead. |
@@ -189,7 +191,15 @@ npm run lint
 
 ## Docker deployment
 
-The checked-in [docker-compose.yml](docker-compose.yml) is the supported all-backend topology. It exposes Redis `6379`, API `3000`, and WebSocket/Yjs `5000`/`5001` on the host, and creates persistent `code-data` and `dind-storage` volumes.
+The checked-in [docker-compose.yml](docker-compose.yml) is the supported all-backend topology. It exposes Redis `6379`, API `3000`, and WebSocket/Yjs `5000` (with `/yjs`) on the host, and creates persistent `code-data` and `dind-storage` volumes.
+
+## Render free deployment
+
+The repository includes [render.yaml](render.yaml) to deploy CodeCanvas completely on Render's Free Tier (no EC2 or DinD required):
+- `codecanvas-redis`: Free Render Key Value store.
+- `codecanvas-api`: Free Web Service running `apps/express-server` with `EXECUTION_MODE=api` (JDoodle primary, Wandbox fallback).
+- `codecanvas-ws`: Free Web Service running `apps/websocket-server` (both JSON WebSockets and Yjs `/yjs` on one port).
+- `codecanvas-frontend`: Free Static Site (`apps/frontend`) with SPA rewrite `/* -> /index.html`. Note that changing any `VITE_*` build-time variable requires triggering a Static Site rebuild.
 
 ```bash
 # Optional: enables AI in the Compose WebSocket service
@@ -212,7 +222,7 @@ docker compose down
 
 This is an implementation-aligned production outline based on `deployment_guide.md`; it adds the reverse proxy required for HTTPS/WSS. A domain name is needed for a trusted TLS certificate.
 
-1. Launch Ubuntu 22.04/24.04 EC2 with sufficient memory for Docker builds and DinD. Allow SSH only from your administration IP, and allow HTTP/HTTPS. Do **not** publicly allow `3000`, `5000`, `5001`, or `6379`.
+1. Launch Ubuntu 22.04/24.04 EC2 with sufficient memory for Docker builds and DinD. Allow SSH only from your administration IP, and allow HTTP/HTTPS. Do **not** publicly allow `3000`, `5000`, or `6379`.
 2. Install Docker Engine plus the Compose plugin, clone the repository, and create a root `.env` containing `GeminiAPI` if AI is wanted.
 
    ```bash
@@ -264,7 +274,7 @@ This is an implementation-aligned production outline based on `deployment_guide.
      ssl_certificate /etc/letsencrypt/live/yjs.example.com/fullchain.pem;
      ssl_certificate_key /etc/letsencrypt/live/yjs.example.com/privkey.pem;
      location / {
-       proxy_pass http://127.0.0.1:5001;
+       proxy_pass http://127.0.0.1:5000/yjs/;
        proxy_http_version 1.1;
        proxy_set_header Upgrade $http_upgrade;
        proxy_set_header Connection "upgrade";
@@ -288,7 +298,7 @@ This is an implementation-aligned production outline based on `deployment_guide.
    ```env
    VITE_PRIMARY_BACKEND_URL=https://api.example.com
    VITE_WS_URL=wss://ws.example.com
-   VITE_YJS_WEBSOCKET_URL=wss://yjs.example.com
+   VITE_YJS_WEBSOCKET_URL=wss://ws.example.com/yjs
    ```
 
 6. Verify `https://api.example.com/`, room joining, Yjs edits between two browsers, a code run, and WebSocket connections. Monitor with `docker compose ps` and `docker compose logs -f`.

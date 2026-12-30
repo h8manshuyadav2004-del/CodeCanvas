@@ -344,8 +344,12 @@ export const CodeEditor = () => {
         editorRef.current = editor;
 
         const doc = new Y.Doc();
-        // Connect to our specialized Yjs WebSocket server on port 5001
-        const provider = new WebsocketProvider(import.meta.env.VITE_YJS_WEBSOCKET_URL || `ws://${window.location.hostname}:5001`, user.roomId, doc);
+        // Connect to the Yjs WebSocket endpoint (/yjs on the realtime WebSocket server)
+        const wsBaseUrl = import.meta.env.VITE_WS_URL?.replace(/\/+$/, "");
+        const defaultYjsUrl = wsBaseUrl
+            ? `${wsBaseUrl}/yjs`
+            : `${window.location.protocol === "https:" ? "wss:" : "ws:"}//${window.location.hostname}:5000/yjs`;
+        const provider = new WebsocketProvider(import.meta.env.VITE_YJS_WEBSOCKET_URL || defaultYjsUrl, user.roomId, doc);
         const type = doc.getText('monaco');
 
         let debounceTimer: ReturnType<typeof setTimeout>;
