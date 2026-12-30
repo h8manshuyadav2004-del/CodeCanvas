@@ -8,7 +8,7 @@ services:
     name: codecanvas-api
     runtime: docker
     plan: free
-    branch: render-deploy
+    branch: main
     dockerfilePath: ./apps/express-server/Dockerfile
     dockerContext: ./apps/express-server
     healthCheckPath: /health
@@ -29,7 +29,7 @@ services:
     name: codecanvas-ws
     runtime: docker
     plan: free
-    branch: render-deploy
+    branch: main
     dockerfilePath: ./apps/websocket-server/Dockerfile
     dockerContext: ./apps/websocket-server
     healthCheckPath: /health
@@ -45,7 +45,7 @@ services:
   - type: web
     name: codecanvas-frontend
     runtime: static
-    branch: render-deploy
+    branch: main
     rootDir: apps/frontend
     buildCommand: npm install && npm run build
     staticPublishPath: dist
