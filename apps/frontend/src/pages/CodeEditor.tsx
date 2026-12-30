@@ -340,6 +340,9 @@ export const CodeEditor = () => {
         toast.info("Gemini AI is analyzing your code...");
     };
 
+    const handleAIActionRef = useRef(handleAIAction);
+    handleAIActionRef.current = handleAIAction;
+
     const handleEditorDidMount = (editor: any) => {
         editorRef.current = editor;
 
@@ -375,21 +378,21 @@ export const CodeEditor = () => {
             label: "🧠 AI: Explain this logic",
             contextMenuGroupId: "navigation",
             contextMenuOrder: 1,
-            run: (ed: any) => handleAIAction(ed, "Explain this logic step-by-step.")
+            run: (ed: any) => handleAIActionRef.current(ed, "Explain this logic step-by-step.")
         });
         editor.addAction({
             id: "ai-find-bugs",
             label: "🐛 AI: Find Bugs",
             contextMenuGroupId: "navigation",
             contextMenuOrder: 2,
-            run: (ed: any) => handleAIAction(ed, "Find bugs or security vulnerabilities in this code.")
+            run: (ed: any) => handleAIActionRef.current(ed, "Find bugs or security vulnerabilities in this code.")
         });
         editor.addAction({
             id: "ai-optimize-code",
             label: "⚡ AI: Optimize Code",
             contextMenuGroupId: "navigation",
             contextMenuOrder: 3,
-            run: (ed: any) => handleAIAction(ed, "Optimize this code for performance and readability.")
+            run: (ed: any) => handleAIActionRef.current(ed, "Optimize this code for performance and readability.")
         });
     }
 

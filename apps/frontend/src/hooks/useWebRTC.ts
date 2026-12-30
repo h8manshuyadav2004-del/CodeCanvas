@@ -15,9 +15,25 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
     const makingOffer = useRef<Record<string, boolean>>({});
     const ignoreOffer = useRef<Record<string, boolean>>({});
     const isSettingRemoteAnswerPending = useRef<Record<string, boolean>>({});
+    const pendingIceCandidates = useRef<Record<string, RTCIceCandidateInit[]>>({});
 
-    const [micEnabled, setMicEnabled] = useState(true);
-    const [videoEnabled, setVideoEnabled] = useState(true);
+    const [micEnabled, setMicEnabled] = useState(false);
+    const [videoEnabled, setVideoEnabled] = useState(false);
+
+    const flushPendingIceCandidates = useCallback(async (peerId: string, pc: RTCPeerConnection) => {
+        const queued = pendingIceCandidates.current[peerId];
+        if (!queued || queued.length === 0) return;
+        pendingIceCandidates.current[peerId] = [];
+        for (const candidate of queued) {
+            try {
+                await pc.addIceCandidate(new RTCIceCandidate(candidate));
+            } catch (err) {
+                if (!ignoreOffer.current[peerId]) {
+                    console.error("Queued ICE candidate error", err);
+                }
+            }
+        }
+    }, []);
 
     const createPeerConnection = useCallback((targetUserId: string) => {
         if (peerConnections.current[targetUserId]) return peerConnections.current[targetUserId];
@@ -27,6 +43,7 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
         makingOffer.current[targetUserId] = false;
         ignoreOffer.current[targetUserId] = false;
         isSettingRemoteAnswerPending.current[targetUserId] = false;
+        pendingIceCandidates.current[targetUserId] = [];
 
         pc.onicecandidate = ({ candidate }) => {
             if (candidate && socket && socket.readyState === WebSocket.OPEN) {
@@ -111,6 +128,26 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
                 createPeerConnection(user.id);
             }
         });
+
+        if (connectedUsers.length > 0) {
+            const activeIds = new Set(connectedUsers.map((u) => u.id));
+            Object.keys(peerConnections.current).forEach((peerId) => {
+                if (!activeIds.has(peerId)) {
+                    try { peerConnections.current[peerId].close(); } catch {}
+                    delete peerConnections.current[peerId];
+                    delete makingOffer.current[peerId];
+                    delete ignoreOffer.current[peerId];
+                    delete isSettingRemoteAnswerPending.current[peerId];
+                    delete pendingIceCandidates.current[peerId];
+                    setRemoteStreams((prev) => {
+                        if (!(peerId in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[peerId];
+                        return next;
+                    });
+                }
+            });
+        }
     }, [connectedUsers, socket, userId, createPeerConnection, roomId]);
 
     // Track sync purely based on MediaStream changes
@@ -145,15 +182,34 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
             return;
         }
 
-        navigator.mediaDevices.getUserMedia({ video: true, audio: true })
-            .then((stream) => {
-                if (isCancelled) {
-                    stream.getTracks().forEach(track => track.stop());
-                } else {
+        const acquireMedia = async () => {
+            const attempts: MediaStreamConstraints[] = [
+                { video: true, audio: true },
+                { audio: true },
+                { video: true },
+            ];
+            for (const constraints of attempts) {
+                try {
+                    const stream = await navigator.mediaDevices.getUserMedia(constraints);
+                    if (isCancelled) {
+                        stream.getTracks().forEach((track) => track.stop());
+                        return;
+                    }
                     setLocalStream(stream);
+                    setMicEnabled(stream.getAudioTracks().some((t) => t.readyState === "live"));
+                    setVideoEnabled(stream.getVideoTracks().some((t) => t.readyState === "live"));
+                    return;
+                } catch (err) {
+                    console.warn("getUserMedia failed for", constraints, err);
                 }
-            })
-            .catch((err) => console.error("Error accessing media devices.", err));
+            }
+            if (!isCancelled) {
+                setMicEnabled(false);
+                setVideoEnabled(false);
+            }
+        };
+
+        acquireMedia();
 
         return () => {
             isCancelled = true;
@@ -194,6 +250,7 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
                     } else {
                         await pc.setRemoteDescription(new RTCSessionDescription(data.offer));
                     }
+                    await flushPendingIceCandidates(data.senderId, pc);
 
                     const answer = await pc.createAnswer();
                     await pc.setLocalDescription(answer);
@@ -212,13 +269,21 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
                         isSettingRemoteAnswerPending.current[data.senderId] = true;
                         await pc.setRemoteDescription(new RTCSessionDescription(data.answer));
                         isSettingRemoteAnswerPending.current[data.senderId] = false;
+                        await flushPendingIceCandidates(data.senderId, pc);
                     }
                 }
 
                 if (data.type === "webrtc_ice_candidate") {
                     try {
                         if (data.candidate && data.candidate.candidate) {
-                            await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+                            if (pc.remoteDescription && pc.remoteDescription.type) {
+                                await pc.addIceCandidate(new RTCIceCandidate(data.candidate));
+                            } else {
+                                if (!pendingIceCandidates.current[data.senderId]) {
+                                    pendingIceCandidates.current[data.senderId] = [];
+                                }
+                                pendingIceCandidates.current[data.senderId].push(data.candidate);
+                            }
                         }
                     } catch(err) {
                         if (!ignoreOffer.current[data.senderId]) {
@@ -237,12 +302,10 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
         return () => {
             socket.removeEventListener("message", handleMessage);
         };
-    }, [socket, createPeerConnection, roomId, userId]);
+    }, [socket, createPeerConnection, flushPendingIceCandidates, roomId, userId]);
 
     const toggleMic = async () => {
-        if (!localStream) return;
-        
-        if (micEnabled) {
+        if (micEnabled && localStream) {
             localStream.getAudioTracks().forEach(track => {
                 track.stop();
             });
@@ -252,23 +315,19 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
             try {
                 const newStream = await navigator.mediaDevices.getUserMedia({ audio: true });
                 const newTrack = newStream.getAudioTracks()[0];
-                
-                const oldTrack = localStream.getAudioTracks()[0];
-                if (oldTrack) localStream.removeTrack(oldTrack);
-                localStream.addTrack(newTrack);
-                
-                // Force React to recognize the stream internally updated
-                setLocalStream(new MediaStream(localStream.getTracks()));
 
+                const baseStream = localStream ? new MediaStream(localStream.getTracks()) : new MediaStream();
+                baseStream.getAudioTracks().forEach((t) => baseStream.removeTrack(t));
+                baseStream.addTrack(newTrack);
+
+                setLocalStream(baseStream);
                 setMicEnabled(true);
             } catch(e) { console.error(e); }
         }
     };
 
     const toggleVideo = async () => {
-        if (!localStream) return;
-        
-        if (videoEnabled) {
+        if (videoEnabled && localStream) {
             localStream.getVideoTracks().forEach(track => {
                 track.stop();
             });
@@ -278,14 +337,12 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
             try {
                 const newStream = await navigator.mediaDevices.getUserMedia({ video: true });
                 const newTrack = newStream.getVideoTracks()[0];
-                
-                const oldTrack = localStream.getVideoTracks()[0];
-                if (oldTrack) localStream.removeTrack(oldTrack);
-                localStream.addTrack(newTrack);
 
-                // Force React to recognize the stream internally updated
-                setLocalStream(new MediaStream(localStream.getTracks()));
+                const baseStream = localStream ? new MediaStream(localStream.getTracks()) : new MediaStream();
+                baseStream.getVideoTracks().forEach((t) => baseStream.removeTrack(t));
+                baseStream.addTrack(newTrack);
 
+                setLocalStream(baseStream);
                 setVideoEnabled(true);
             } catch(e) { console.error(e); }
         }

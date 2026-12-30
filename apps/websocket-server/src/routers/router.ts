@@ -193,25 +193,52 @@ const requestRouter: Record<string, MessageHandler> = {
 
         try {
             const model = genAI.getGenerativeModel({ model: "gemini-3.5-flash-lite" });
-            const prompt = `You are a legendary, expert Senior Software Engineer and AI Pair Programmer. 
+            const selectedLanguage = data.language || 'javascript';
+            const prompt = `You are a legendary, expert Senior Software Engineer and AI Pair Programmer.
 Respond to the following request precisely, concisely, and with accurate markdown code snippets.
+Also check whether the highlighted code actually matches the Selected Editor Language below. If there is a language mismatch (for example, C++ code while JavaScript is selected), point it out clearly first so the user knows to switch the language dropdown before running the code.
 
+Selected Editor Language: ${selectedLanguage}
 User Request: ${data.prompt}
 
 Context (Highlighted Code snippet):
-\`\`\`${data.language || 'javascript'}
+\`\`\`${selectedLanguage}
 ${data.code}
 \`\`\`
 `;
-            const result = await model.generateContentStream(prompt);
+            let streamedAny = false;
+            try {
+                const result = await model.generateContentStream(prompt);
+                // Prevent unhandled rejection from the tee'd response promise if the stream errors
+                result.response.catch(() => {});
 
-            for await (const chunk of result.stream) {
-                const chunkText = chunk.text();
-                publisherClient.publish(roomId, JSON.stringify({
+                for await (const chunk of result.stream) {
+                    const chunkText = chunk.text();
+                    if (!chunkText) continue;
+                    streamedAny = true;
+                    await publisherClient.publish(roomId, JSON.stringify({
+                        type: "broadcast", excludeUserId: "ai-assistant", data: {
+                            type: "chat_ai_chunk",
+                            messageId: data.messageId,
+                            text: chunkText,
+                            senderId: "ai-assistant",
+                            senderName: "Gemini AI",
+                            timestamp: Date.now()
+                        }
+                    }));
+                }
+            } catch (streamError: any) {
+                console.warn("AI stream error, checking fallback:", streamError?.message || streamError);
+                if (streamedAny) {
+                    throw streamError;
+                }
+                const fallbackResult = await model.generateContent(prompt);
+                const fullText = fallbackResult.response.text();
+                await publisherClient.publish(roomId, JSON.stringify({
                     type: "broadcast", excludeUserId: "ai-assistant", data: {
                         type: "chat_ai_chunk",
                         messageId: data.messageId,
-                        text: chunkText,
+                        text: fullText,
                         senderId: "ai-assistant",
                         senderName: "Gemini AI",
                         timestamp: Date.now()
@@ -224,9 +251,9 @@ ${data.code}
                 type: "broadcast", excludeUserId: "ai-assistant", data: {
                     type: "chat_ai_error",
                     messageId: data.messageId,
-                    error: "Failed to generate AI response: " + error.message
+                    error: "Failed to generate AI response: " + (error?.message || String(error))
                 }
-            }));
+            })).catch((pubErr: any) => console.error("Failed to publish AI error:", pubErr));
         }
     },
 };

@@ -13,22 +13,35 @@ interface UserListProps {
   micEnabled?: boolean; videoEnabled?: boolean; toggleMic?: () => void; toggleVideo?: () => void;
 }
 
-const VideoStream = ({ stream, muted = false, onClick }: { stream: MediaStream | null, muted?: boolean, onClick?: () => void }) => {
+const VideoStream = ({ stream, onClick }: { stream: MediaStream | null, onClick?: () => void }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
-  useEffect(() => { if (videoRef.current && stream) videoRef.current.srcObject = stream; }, [stream]);
+  useEffect(() => {
+    if (videoRef.current) videoRef.current.srcObject = stream || null;
+  }, [stream]);
   return (
     <button type="button" onClick={onClick} className="relative mt-3 aspect-video w-full overflow-hidden rounded-lg border border-border bg-muted text-muted-foreground transition-colors hover:border-white/20">
-      {stream ? <video ref={videoRef} autoPlay playsInline muted={muted} className="size-full object-cover" /> : <span className="flex size-full items-center justify-center"><VideoIcon size={22} /></span>}
+      {/* Video elements stay muted because RemoteAudio plays every remote peer's audio continuously without echo */}
+      {stream ? <video ref={videoRef} autoPlay playsInline muted className="size-full object-cover" /> : <span className="flex size-full items-center justify-center"><VideoIcon size={22} /></span>}
       <span className="absolute bottom-2 right-2 rounded bg-black/60 px-2 py-1 text-[11px] text-white">Expand</span>
     </button>
   );
+};
+
+const RemoteAudio = ({ stream }: { stream: MediaStream }) => {
+  const audioRef = useRef<HTMLAudioElement>(null);
+  useEffect(() => {
+    if (!audioRef.current) return;
+    audioRef.current.srcObject = stream;
+    audioRef.current.play().catch(() => {});
+  }, [stream]);
+  return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
 };
 
 export const UserList = ({ users, roomId, localUserId, localUserName, localStream, remoteStreams, micEnabled, videoEnabled, toggleMic, toggleVideo }: UserListProps) => {
   const [copied, setCopied] = useState(false);
   const [expandedUsers, setExpandedUsers] = useState<Record<string, boolean>>({});
   const [zoomedStream, setZoomedStream] = useState<{ stream: MediaStream | null; label: string } | null>(null);
-  const remoteUsers = users.filter((user) => user.id !== localUserId && user.name !== localUserName);
+  const remoteUsers = users.filter((user) => user.id !== localUserId);
 
   const copyInviteCode = async () => {
     try {
@@ -55,12 +68,15 @@ export const UserList = ({ users, roomId, localUserId, localUserName, localStrea
           <IconButton label={videoEnabled ? "Turn off camera" : "Turn on camera"} onClick={toggleVideo}>{videoEnabled ? <Camera /> : <CameraOff />}</IconButton>
         </div>}
       </div>
-      {expandedUsers[isLocal ? "local" : participant.id] && <VideoStream stream={isLocal ? localStream || null : remoteStreams?.[participant.id] || null} muted={isLocal} onClick={() => setZoomedStream({ stream: isLocal ? localStream || null : remoteStreams?.[participant.id] || null, label: isLocal ? "You" : participant.name })} />}
+      {expandedUsers[isLocal ? "local" : participant.id] && <VideoStream stream={isLocal ? localStream || null : remoteStreams?.[participant.id] || null} onClick={() => setZoomedStream({ stream: isLocal ? localStream || null : remoteStreams?.[participant.id] || null, label: isLocal ? "You" : participant.name })} />}
     </div>
   );
 
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {remoteStreams && Object.entries(remoteStreams).map(([peerId, stream]) => (
+        <RemoteAudio key={peerId} stream={stream} />
+      ))}
       <div className="border-b border-border px-4 py-4">
         <SectionHeader title="People" description={users.length + " active in this workspace"} />
       </div>
@@ -82,7 +98,7 @@ export const UserList = ({ users, roomId, localUserId, localUserName, localStrea
       {zoomedStream && <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
         <div className="relative aspect-video w-full max-w-5xl overflow-hidden rounded-xl border border-border bg-card">
           <IconButton label="Close video" onClick={() => setZoomedStream(null)} className="absolute right-3 top-3 z-10 bg-black/60 text-white"><X /></IconButton>
-          <VideoStream stream={zoomedStream.stream} muted={zoomedStream.label === "You"} />
+          <VideoStream stream={zoomedStream.stream} />
           <span className="absolute bottom-3 left-3 rounded bg-black/60 px-3 py-1.5 text-sm text-white">{zoomedStream.label}</span>
         </div>
       </div>}
