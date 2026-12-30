@@ -1,107 +1,131 @@
-import { Check, Copy, Mic, MicOff, Camera, CameraOff, Video as VideoIcon, X, Users, Link } from "lucide-react";
-import { useState, useRef, useEffect } from "react";
+import { Check, Copy, Link, Users, UserX } from "lucide-react";
+import { useState } from "react";
 import { toast } from "sonner";
-import { IconButton } from "@/components/ui/icon-button";
 import { ParticipantAvatar } from "@/components/ui/participant-avatar";
-import { SectionHeader } from "@/components/ui/section-header";
-import { StatusChip } from "@/components/ui/status-chip";
+import { copyToClipboard } from "@/lib/clipboard";
 
-interface User { id: string; name: string; }
-interface UserListProps {
-  users: User[]; roomId: string; localUserId?: string; localUserName?: string;
-  localStream?: MediaStream | null; remoteStreams?: Record<string, MediaStream>;
-  micEnabled?: boolean; videoEnabled?: boolean; toggleMic?: () => void; toggleVideo?: () => void;
+interface User {
+  id: string;
+  name: string;
 }
 
-const VideoStream = ({ stream, onClick }: { stream: MediaStream | null, onClick?: () => void }) => {
-  const videoRef = useRef<HTMLVideoElement>(null);
-  useEffect(() => {
-    if (videoRef.current) videoRef.current.srcObject = stream || null;
-  }, [stream]);
-  return (
-    <button type="button" onClick={onClick} className="relative mt-3 aspect-video w-full overflow-hidden rounded-lg border border-border bg-muted text-muted-foreground transition-colors hover:border-white/20">
-      {/* Video elements stay muted because RemoteAudio plays every remote peer's audio continuously without echo */}
-      {stream ? <video ref={videoRef} autoPlay playsInline muted className="size-full object-cover" /> : <span className="flex size-full items-center justify-center"><VideoIcon size={22} /></span>}
-      <span className="absolute bottom-2 right-2 rounded bg-black/60 px-2 py-1 text-[11px] text-white">Expand</span>
-    </button>
-  );
-};
+interface UserListProps {
+  users: User[];
+  roomId: string;
+  localUserId?: string;
+  localUserName?: string;
+  ownerId?: string | null;
+  onKickUser?: (targetUserId: string, targetName: string) => void;
+}
 
-const RemoteAudio = ({ stream }: { stream: MediaStream }) => {
-  const audioRef = useRef<HTMLAudioElement>(null);
-  useEffect(() => {
-    if (!audioRef.current) return;
-    audioRef.current.srcObject = stream;
-    audioRef.current.play().catch(() => {});
-  }, [stream]);
-  return <audio ref={audioRef} autoPlay playsInline className="hidden" />;
-};
-
-export const UserList = ({ users, roomId, localUserId, localUserName, localStream, remoteStreams, micEnabled, videoEnabled, toggleMic, toggleVideo }: UserListProps) => {
-  const [copied, setCopied] = useState(false);
-  const [expandedUsers, setExpandedUsers] = useState<Record<string, boolean>>({});
-  const [zoomedStream, setZoomedStream] = useState<{ stream: MediaStream | null; label: string } | null>(null);
+export const UserList = ({
+  users,
+  roomId,
+  localUserId,
+  localUserName,
+  ownerId,
+  onKickUser,
+}: UserListProps) => {
+  const [copiedKey, setCopiedKey] = useState<"id" | "link" | null>(null);
   const remoteUsers = users.filter((user) => user.id !== localUserId);
+  const isLocalOwner = Boolean(ownerId && localUserId && ownerId === localUserId);
 
-  const copyInviteCode = async () => {
-    try {
-      await navigator.clipboard.writeText(window.location.origin + "/" + roomId);
-      setCopied(true);
-      toast.message("Invite link copied");
-      setTimeout(() => setCopied(false), 2000);
-    } catch { toast.error("Failed to copy invite link"); }
+  const handleCopy = async (kind: "id" | "link") => {
+    const value = kind === "id" ? roomId : `${window.location.origin}/${roomId}`;
+    const ok = await copyToClipboard(value);
+    if (ok) {
+      setCopiedKey(kind);
+      toast.success(kind === "id" ? "Room ID copied" : "Invite link copied");
+      setTimeout(() => setCopiedKey(null), 2000);
+    } else {
+      toast.error(kind === "id" ? "Failed to copy room ID" : "Failed to copy invite link");
+    }
   };
-  const toggleExpand = (id: string) => setExpandedUsers((previous) => ({ ...previous, [id]: !previous[id] }));
 
-  const participant = (participant: User, isLocal: boolean) => (
-    <div key={participant.id} className="rounded-lg px-3 py-3 transition-colors hover:bg-white/[0.03]">
-      <div className="flex items-center gap-3">
-        <button type="button" onClick={() => toggleExpand(isLocal ? "local" : participant.id)} className="flex min-w-0 flex-1 items-center gap-3 text-left">
-          <ParticipantAvatar name={participant.name} />
-          <span className="min-w-0">
-            <span className="block truncate text-sm font-medium text-foreground">{participant.name}{isLocal ? " (You)" : ""}</span>
-            <StatusChip status="success" className="mt-0.5 text-xs">Online · {isLocal ? "Owner" : "Collaborator"}</StatusChip>
-          </span>
-        </button>
-        {isLocal && <div className="flex items-center gap-1">
-          <IconButton label={micEnabled ? "Mute microphone" : "Turn on microphone"} onClick={toggleMic}>{micEnabled ? <Mic /> : <MicOff />}</IconButton>
-          <IconButton label={videoEnabled ? "Turn off camera" : "Turn on camera"} onClick={toggleVideo}>{videoEnabled ? <Camera /> : <CameraOff />}</IconButton>
-        </div>}
+  const renderParticipant = (participant: User, isLocal: boolean) => {
+    const isOwner = Boolean(ownerId && participant.id === ownerId);
+    const canKick = isLocalOwner && !isLocal && Boolean(onKickUser);
+
+    return (
+      <div
+        key={participant.id}
+        className="flex items-center gap-2.5 rounded-md px-2 py-1.5 transition-colors hover:bg-white/[0.04]"
+      >
+        <ParticipantAvatar name={participant.name} className="size-7 text-[11px]" />
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-xs font-medium text-foreground">
+            {participant.name}
+            {isLocal ? <span className="ml-1 text-muted-foreground">(You)</span> : null}
+          </p>
+          <p className="flex items-center gap-1.5 text-[10px] text-muted-foreground">
+            <span className={`size-1.5 rounded-full ${isOwner ? "bg-amber-400" : "bg-emerald-500"}`} />
+            {isOwner ? "Owner" : "Collaborator"}
+          </p>
+        </div>
+        {canKick && (
+          <button
+            type="button"
+            title={`Remove ${participant.name}`}
+            aria-label={`Remove ${participant.name}`}
+            onClick={() => onKickUser?.(participant.id, participant.name)}
+            className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-red-500/15 hover:text-red-400"
+          >
+            <UserX className="size-3.5" />
+          </button>
+        )}
       </div>
-      {expandedUsers[isLocal ? "local" : participant.id] && <VideoStream stream={isLocal ? localStream || null : remoteStreams?.[participant.id] || null} onClick={() => setZoomedStream({ stream: isLocal ? localStream || null : remoteStreams?.[participant.id] || null, label: isLocal ? "You" : participant.name })} />}
-    </div>
-  );
+    );
+  };
 
   return (
     <div className="flex h-full min-h-0 flex-col">
-      {remoteStreams && Object.entries(remoteStreams).map(([peerId, stream]) => (
-        <RemoteAudio key={peerId} stream={stream} />
-      ))}
-      <div className="border-b border-border px-4 py-4">
-        <SectionHeader title="People" description={users.length + " active in this workspace"} />
+      <div className="flex items-center justify-between border-b border-border px-3 py-2.5">
+        <h2 className="text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+          People
+        </h2>
+        <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] font-medium text-muted-foreground">
+          {users.length} online
+        </span>
       </div>
-      <div className="min-h-0 flex-1 overflow-y-auto p-2">
-        {localUserName && participant({ id: localUserId || "local", name: localUserName }, true)}
-        {remoteUsers.map((participantUser) => participant(participantUser, false))}
-        {!localUserName && users.length === 0 && <div className="flex h-40 flex-col items-center justify-center text-center text-muted-foreground"><Users className="mb-3 size-8" />No collaborators yet</div>}
+
+      <div className="min-h-0 flex-1 space-y-0.5 overflow-y-auto p-1.5">
+        {localUserName && renderParticipant({ id: localUserId || "local", name: localUserName }, true)}
+        {remoteUsers.map((participantUser) => renderParticipant(participantUser, false))}
+        {!localUserName && users.length === 0 && (
+          <div className="flex h-32 flex-col items-center justify-center text-center text-xs text-muted-foreground">
+            <Users className="mb-2 size-5 opacity-60" />
+            No collaborators yet
+          </div>
+        )}
       </div>
-      <div className="border-t border-border p-4">
-        <p className="mb-1 text-sm font-medium text-foreground">Invite collaborators</p>
-        <p className="mb-3 text-xs leading-5 text-muted-foreground">Share this workspace with your team.</p>
-        <p className="mb-1.5 text-xs font-medium text-muted-foreground">Room ID</p>
-        <div className="flex items-center gap-2 rounded-lg bg-muted p-2">
-          <Link className="size-4 shrink-0 text-muted-foreground" />
-          <code className="min-w-0 flex-1 truncate text-xs text-foreground">{roomId || "Loading..."}</code>
-          <IconButton label="Copy invite link" onClick={copyInviteCode}>{copied ? <Check /> : <Copy />}</IconButton>
+
+      <div className="space-y-2 border-t border-border p-3">
+        <div>
+          <p className="mb-1 text-[11px] font-medium text-muted-foreground">Room ID</p>
+          <div className="flex items-center gap-1.5 rounded-md border border-border bg-muted/60 px-2 py-1.5">
+            <code className="min-w-0 flex-1 select-all truncate font-mono text-[11px] text-foreground">
+              {roomId || "Loading..."}
+            </code>
+            <button
+              type="button"
+              aria-label="Copy room ID"
+              title="Copy room ID"
+              onClick={() => handleCopy("id")}
+              className="inline-flex size-6 shrink-0 items-center justify-center rounded text-muted-foreground transition-colors hover:bg-background hover:text-foreground"
+            >
+              {copiedKey === "id" ? <Check className="size-3.5 text-emerald-400" /> : <Copy className="size-3.5" />}
+            </button>
+          </div>
         </div>
+        <button
+          type="button"
+          onClick={() => handleCopy("link")}
+          className="flex w-full items-center justify-center gap-1.5 rounded-md border border-border bg-muted/40 px-2.5 py-1.5 text-[11px] font-medium text-foreground transition-colors hover:bg-muted"
+        >
+          {copiedKey === "link" ? <Check className="size-3.5 text-emerald-400" /> : <Link className="size-3.5 text-muted-foreground" />}
+          {copiedKey === "link" ? "Invite link copied" : "Copy invite link"}
+        </button>
       </div>
-      {zoomedStream && <div role="dialog" aria-modal="true" className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 p-4">
-        <div className="relative aspect-video w-full max-w-5xl overflow-hidden rounded-xl border border-border bg-card">
-          <IconButton label="Close video" onClick={() => setZoomedStream(null)} className="absolute right-3 top-3 z-10 bg-black/60 text-white"><X /></IconButton>
-          <VideoStream stream={zoomedStream.stream} />
-          <span className="absolute bottom-3 left-3 rounded bg-black/60 px-3 py-1.5 text-sm text-white">{zoomedStream.label}</span>
-        </div>
-      </div>}
     </div>
   );
 };

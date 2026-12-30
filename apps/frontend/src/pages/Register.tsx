@@ -8,6 +8,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { FiCode, FiUsers, FiUser, FiHash } from 'react-icons/fi'; // Icons for the UI
 import { motion } from 'framer-motion'; // Library for smooth animations
+import { saveSession } from "@/lib/session";
 
 export const Register = () => {
     // --- LOCAL STATE ---
@@ -50,7 +51,7 @@ export const Register = () => {
 
             // Establish the actual WebSocket connection to the backend server
             // Passes roomId, id, and name as query parameters in the URL
-            const ws = new WebSocket(`${import.meta.env.VITE_WS_URL}?roomId=${finalRoomId}&id=${currentUserId}&name=${name}`);
+            const ws = new WebSocket(`${import.meta.env.VITE_WS_URL}?roomId=${encodeURIComponent(finalRoomId)}&id=${encodeURIComponent(currentUserId)}&name=${encodeURIComponent(name.trim())}`);
 
             // Save this connection to global state so the rest of the app can use it
             setSocket(ws);
@@ -71,12 +72,14 @@ export const Register = () => {
                     setRoomId(data.roomId);
                     console.log("Room ID: ", data.roomId);
                     
-                    // Update global user state to include the confirmed room ID
-                    setUser({
+                    // Update global user state and persist in sessionStorage so refresh stays in room
+                    const session = {
                         id: currentUserId,
-                        name: name,
+                        name: name.trim(),
                         roomId: data.roomId
-                    });
+                    };
+                    saveSession(session);
+                    setUser(session);
                     
                     setLoading(false);
                     // Navigate the user away from the register page and into the actual code editor room!
@@ -115,8 +118,9 @@ export const Register = () => {
 
     // Called when user clicks "Join Existing Room"
     const handleJoinRoom = () => {
-        if (roomId != "" && !loading) {
-            initializeSocket(roomId); // Triggers socket init with the provided roomId
+        const trimmed = roomId.trim();
+        if (trimmed !== "" && !loading) {
+            initializeSocket(trimmed); // Triggers socket init with the provided roomId
         } else {
             alert("Please enter a valid room ID"); // Prevents joining without an ID
         }
@@ -149,10 +153,37 @@ export const Register = () => {
 
                 <motion.section initial={{ opacity: 0, y: 20 }} animate={{ opacity: 1, y: 0 }} transition={{ duration: 0.45, delay: 0.1 }} className="rounded-2xl border border-border bg-card p-6 shadow-[0_24px_80px_rgba(0,0,0,.32)] sm:p-8">
                     <div className="mb-8"><p className="text-sm font-medium text-blue-300">Enter workspace</p><h2 className="mt-2 text-2xl font-semibold tracking-tight">Join your collaborators</h2><p className="mt-2 text-sm leading-6 text-muted-foreground">Use an invite ID or start a new shared room.</p></div>
-                    <div className="space-y-5">
-                        <div><label htmlFor="name" className="mb-2 block text-sm font-medium">Your name</label><div className="relative"><FiUser className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input id="name" type="text" placeholder="How should your team know you?" value={name} onChange={(event) => setName(event.target.value)} className="h-12 pl-10" /></div></div>
-                        <div><div className="mb-2 flex items-center justify-between"><label htmlFor="roomId" className="text-sm font-medium">Room ID</label><span className="text-xs text-muted-foreground">Optional for a new room</span></div><div className="relative"><FiHash className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" /><Input id="roomId" type="text" placeholder="Paste an invite room ID" value={roomId} onChange={(event) => setRoomId(event.target.value)} className="h-12 pl-10 font-mono" /></div></div>
-                        <div className="space-y-3 pt-2"><Button className="h-12 w-full" disabled={loading || !name} onClick={handleNewRoom}>{loading ? <span className="size-4 animate-spin rounded-full border-2 border-white/30 border-t-white" /> : <FiCode />} {loading ? "Preparing workspace..." : "Create new workspace"}</Button><Button variant="outline" className="h-12 w-full" disabled={loading || !roomId || !name} onClick={handleJoinRoom}><FiUsers /> {loading ? "Connecting..." : "Join with invite"}</Button></div>
+                    <div className="space-y-4">
+                        <div>
+                            <label htmlFor="name" className="mb-2 block text-sm font-medium">Your name</label>
+                            <div className="relative">
+                                <FiUser className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                                <Input id="name" type="text" placeholder="How should your team know you?" value={name} onChange={(event) => setName(event.target.value)} className="h-11 pl-10" />
+                            </div>
+                        </div>
+
+                        <Button className="h-11 w-full" disabled={loading || !name.trim()} onClick={handleNewRoom}>
+                            {loading ? <span className="size-4 animate-spin rounded-full border-2 border-white/30 border-t-white" /> : <FiCode />}
+                            {loading ? "Preparing workspace..." : "Create new workspace"}
+                        </Button>
+
+                        <div className="relative flex items-center py-1">
+                            <div className="flex-1 border-t border-border" />
+                            <span className="px-3 text-[11px] font-medium uppercase tracking-wider text-muted-foreground">or join existing</span>
+                            <div className="flex-1 border-t border-border" />
+                        </div>
+
+                        <div>
+                            <label htmlFor="roomId" className="mb-2 block text-sm font-medium">Room ID</label>
+                            <div className="relative">
+                                <FiHash className="pointer-events-none absolute left-3 top-1/2 size-4 -translate-y-1/2 text-muted-foreground" />
+                                <Input id="roomId" type="text" placeholder="Paste an invite room ID" value={roomId} onChange={(event) => setRoomId(event.target.value)} className="h-11 pl-10 font-mono" />
+                            </div>
+                        </div>
+
+                        <Button variant="outline" className="h-11 w-full" disabled={loading || !roomId.trim() || !name.trim()} onClick={handleJoinRoom}>
+                            <FiUsers /> {loading ? "Connecting..." : "Join with invite"}
+                        </Button>
                     </div>
                     <p className="mt-7 border-t border-border pt-5 text-center text-xs leading-5 text-muted-foreground">By continuing, you will join a collaborative code session. Nothing to install.</p>
                 </motion.section>

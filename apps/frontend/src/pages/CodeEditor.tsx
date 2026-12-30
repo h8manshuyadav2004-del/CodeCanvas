@@ -15,10 +15,13 @@ import { ChatWindow } from "@/components/ChatWindow";
 import type { ChatMessage } from "@/components/ChatWindow";
 import Whiteboard from "@/components/Whiteboard";
 import { CodeOutput } from "@/components/CodeOutput";
+import { VideoStrip } from "@/components/VideoStrip";
 import { useWebRTC } from "@/hooks/useWebRTC";
 import { toast } from "sonner";
 import { v4 as uuidv4 } from "uuid";
 import { X } from "lucide-react";
+import { copyToClipboard } from "@/lib/clipboard";
+import { clearSession, loadSession } from "@/lib/session";
 
 // CodeEditor Component
 export const CodeEditor = () => {
@@ -35,7 +38,23 @@ export const CodeEditor = () => {
     const [activeTab, setActiveTab] = useState<'users' | 'chat' | 'io'>('users');
     const [activeView, setActiveView] = useState<'editor' | 'whiteboard'>('editor');
     const [isChatZoomed, setIsChatZoomed] = useState(false);
+    const [hasUnreadChat, setHasUnreadChat] = useState(false);
+    const [hasUnreadOutput, setHasUnreadOutput] = useState(false);
+    const activeTabRef = useRef<'users' | 'chat' | 'io'>('users');
+    activeTabRef.current = activeTab;
+    const runTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
     const navigate = useNavigate();
+
+    const clearRunTimeout = () => {
+        if (runTimeoutRef.current) {
+            clearTimeout(runTimeoutRef.current);
+            runTimeoutRef.current = null;
+        }
+    };
+
+    useEffect(() => {
+        return () => clearRunTimeout();
+    }, []);
 
     const handleEditorWillMount = (monaco: any) => {
         registerMonacoSnippets(monaco);
@@ -43,54 +62,99 @@ export const CodeEditor = () => {
 
     // multipleyer state
     const [connectedUsers, setConnectedUsers] = useRecoilState<any[]>(connectedUsersAtom);
+    const [ownerId, setOwnerId] = useState<string | null>(null);
     const params = useParams();
+    const isExitingRef = useRef(false);
 
-    const { localStream, remoteStreams, toggleMic, toggleVideo, micEnabled, videoEnabled } = useWebRTC(socket, user.id, user.roomId, connectedUsers);
+    const { localStream, remoteStreams, remoteMediaStates, toggleMic, toggleVideo, micEnabled, videoEnabled } = useWebRTC(socket, user.id, user.roomId, connectedUsers);
+
+    // Reconnect WebSocket automatically after a page refresh when a session exists in sessionStorage
+    useEffect(() => {
+        if (socket || isExitingRef.current) return;
+
+        const session = user.id && user.roomId && user.name ? user : loadSession(params.roomId);
+        if (!session) {
+            navigate('/' + (params.roomId || 'join'), { replace: true });
+            return;
+        }
+
+        if (!user.id || !user.roomId) {
+            setUser(session);
+        }
+
+        const ws = new WebSocket(
+            `${import.meta.env.VITE_WS_URL}?roomId=${encodeURIComponent(session.roomId)}&id=${encodeURIComponent(session.id)}&name=${encodeURIComponent(session.name)}`
+        );
+        setSocket(ws);
+    }, [socket, user, params.roomId, navigate, setSocket, setUser]);
 
     useEffect(() => {
-        if (!socket) {
-            navigate('/' + params.roomId);
-        } else {
+        if (!socket) return;
+
+        const requestInitialState = () => {
+            if (socket.readyState !== WebSocket.OPEN) return;
             socket.send(
                 JSON.stringify({
                     type: "requestToGetUsers",
                     roomId: user.roomId
                 })
             );
-
             socket.send(
                 JSON.stringify({
                     type: "requestForAllData",
                 })
-            )
+            );
+        };
 
-            socket.onclose = () => {
-                console.log('Socket closed');
-                setUser({
-                    id: "",
-                    name: "",
-                    roomId: ""
-                })
-
-                setSocket(null);
-            }
-
-            return () => {
-                socket?.close();
-            }
+        if (socket.readyState === WebSocket.OPEN) {
+            requestInitialState();
+        } else {
+            socket.addEventListener("open", requestInitialState);
         }
-    }, [socket, user.id]);
+
+        socket.onclose = () => {
+            console.log('Socket closed');
+            setSocket(null);
+            if (isExitingRef.current) {
+                setUser({ id: "", name: "", roomId: "" });
+                setConnectedUsers([]);
+            }
+        };
+
+        return () => {
+            socket.removeEventListener("open", requestInitialState);
+            socket.onclose = null;
+            socket.close();
+        };
+    }, [socket, user.id, user.roomId]);
 
     useEffect(() => {
-        if (!socket) {
-            navigate('/' + params.roomId);
-        } else {
-            const handleMessage = (event: MessageEvent) => {
+        if (!socket) return;
+        const handleMessage = (event: MessageEvent) => {
                 const data = JSON.parse(event.data);
 
                 if (data.type === 'users') {
                     toast.success("Users updated in room")
                     setConnectedUsers(data.users);
+                    if (data.ownerId !== undefined) {
+                        setOwnerId(data.ownerId);
+                    }
+                }
+
+                if (data.type === 'kicked') {
+                    isExitingRef.current = true;
+                    clearSession();
+                    toast.error(data.reason || "You were removed by the room owner.");
+                    if (socket) {
+                        socket.onclose = null;
+                        socket.close();
+                    }
+                    setSocket(null);
+                    setConnectedUsers([]);
+                    setOwnerId(null);
+                    setUser({ id: "", name: "", roomId: "" });
+                    navigate("/", { replace: true });
+                    return;
                 }
 
                 if (data.type === "code") {
@@ -98,7 +162,11 @@ export const CodeEditor = () => {
                 }
 
                 if (data.type === "output") {
+                    clearRunTimeout();
                     setOutput((prevOutput) => [...prevOutput, data.message]);
+                    if (activeTabRef.current !== "io") {
+                        setHasUnreadOutput(true);
+                    }
                     toast.success("Code compiled successfully", {
                         description: "You can see the code output in output section",
                     })
@@ -142,6 +210,9 @@ export const CodeEditor = () => {
                 }
 
                 if (data.type === "chat_ai_chunk") {
+                    if (activeTabRef.current !== "chat") {
+                        setHasUnreadChat(true);
+                    }
                     setChatMessages((prev) => {
                         const existingMsgIndex = prev.findIndex(m => m.id === data.messageId);
                         if (existingMsgIndex >= 0) {
@@ -178,6 +249,9 @@ export const CodeEditor = () => {
                 }
 
                 if (data.type === "chat_message") {
+                    if (activeTabRef.current !== "chat") {
+                        setHasUnreadChat(true);
+                    }
                     setChatMessages((prev) => [
                         ...prev,
                         {
@@ -191,16 +265,15 @@ export const CodeEditor = () => {
                     ]);
                 }
             };
-            
-            socket.addEventListener('message', handleMessage);
-            return () => {
-                socket.removeEventListener('message', handleMessage);
-            };
-        }
+
+        socket.addEventListener('message', handleMessage);
+        return () => {
+            socket.removeEventListener('message', handleMessage);
+        };
     }, [socket, code, input, language, currentButtonState, isLoading, connectedUsers, navigate, params.roomId]);
 
     const handleSubmit = async () => {
-        console.log("clicked")
+        clearRunTimeout();
         handleButtonStatus("Submitting...", true);
 
         const submission = {
@@ -210,29 +283,47 @@ export const CodeEditor = () => {
             input
         };
 
-        console.log("submission here->")
-        console.log(JSON.stringify(submission));
-
-        console.log(submission);
-        console.log(`${import.meta.env.VITE_PRIMARY_BACKEND_URL}`)
-        const res = await fetch(`${import.meta.env.VITE_PRIMARY_BACKEND_URL}/submit`, {
-            method: "POST",
-            headers: {
-                "Content-Type": "application/json",
-            },
-            body: JSON.stringify(submission),
-        });
-
-        handleButtonStatus("Compiling...", true);
-
-        if (!res.ok) {
+        // 30s client-side safety reset so a dropped WS message can never leave the Run button stuck
+        runTimeoutRef.current = setTimeout(() => {
+            runTimeoutRef.current = null;
             setOutput((prevOutput) => [
                 ...prevOutput,
-                "Error submitting code. Please try again.",
+                "Timed out waiting for execution output. Please try again.",
+            ]);
+            if (activeTabRef.current !== "io") {
+                setHasUnreadOutput(true);
+            }
+            handleButtonStatus("Submit Code", false);
+        }, 30_000);
+
+        try {
+            const res = await fetch(`${import.meta.env.VITE_PRIMARY_BACKEND_URL}/submit`, {
+                method: "POST",
+                headers: {
+                    "Content-Type": "application/json",
+                },
+                body: JSON.stringify(submission),
+            });
+
+            if (!res.ok) {
+                clearRunTimeout();
+                setOutput((prevOutput) => [
+                    ...prevOutput,
+                    "Error submitting code. Please try again.",
+                ]);
+                handleButtonStatus("Submit Code", false);
+                return;
+            }
+
+            handleButtonStatus("Compiling...", true);
+        } catch {
+            clearRunTimeout();
+            setOutput((prevOutput) => [
+                ...prevOutput,
+                "Network error submitting code. Please try again.",
             ]);
             handleButtonStatus("Submit Code", false);
         }
-
     }
 
     const handleInputChange = (e: any) => {
@@ -295,12 +386,50 @@ export const CodeEditor = () => {
     };
 
     const handleShare = async () => {
-        try {
-            await navigator.clipboard.writeText(window.location.origin + "/" + user.roomId);
+        const roomId = user.roomId || params.roomId || "";
+        const ok = await copyToClipboard(`${window.location.origin}/${roomId}`);
+        if (ok) {
             toast.success("Invite link copied");
-        } catch {
+        } else {
             toast.error("Unable to copy invite link");
         }
+    };
+
+    const handleCopyRoomId = async () => {
+        const roomId = user.roomId || params.roomId || "";
+        const ok = await copyToClipboard(roomId);
+        if (ok) {
+            toast.success("Room ID copied");
+        } else {
+            toast.error("Unable to copy room ID");
+        }
+    };
+
+    const handleExitRoom = () => {
+        isExitingRef.current = true;
+        clearSession();
+        if (socket) {
+            if (socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: "leave_room", roomId: user.roomId }));
+            }
+            socket.onclose = null;
+            socket.close();
+        }
+        setSocket(null);
+        setConnectedUsers([]);
+        setOwnerId(null);
+        setUser({ id: "", name: "", roomId: "" });
+        navigate("/", { replace: true });
+    };
+
+    const handleKickUser = (targetUserId: string, targetName: string) => {
+        if (!socket || socket.readyState !== WebSocket.OPEN) return;
+        socket.send(JSON.stringify({
+            type: "kick_user",
+            roomId: user.roomId,
+            targetUserId,
+        }));
+        toast.info(`Removing ${targetName} from room...`);
     };
 
     const handleAIAction = (ed: any, prompt: string) => {
@@ -397,8 +526,8 @@ export const CodeEditor = () => {
     }
 
     return (
-        <div className="min-h-screen bg-background text-foreground">
-            <div className="mx-auto max-w-[1600px] px-4 lg:px-6">
+        <div className="h-screen overflow-hidden bg-background text-foreground">
+            <div className="mx-auto flex h-full max-w-[1600px] flex-col px-3 pb-2.5 lg:px-4">
                 <CodeEditorHeader
                     language={language}
                     onLanguageChange={handleLanguageChange}
@@ -409,15 +538,16 @@ export const CodeEditor = () => {
                     onViewChange={setActiveView}
                     participantCount={connectedUsers.length}
                     onShare={handleShare}
+                    onCopyRoomId={handleCopyRoomId}
+                    onExitRoom={handleExitRoom}
                 />
 
-                <div className="grid h-[calc(100vh-88px)] grid-cols-1 gap-4 xl:grid-cols-4">
-                    {/* Code Editor / Whiteboard - Takes 75% space on desktop */}
-                    <div className="xl:col-span-3 order-2 xl:order-1 h-full min-h-0">
-                        <div className="h-full overflow-hidden rounded-xl border border-border bg-[#1e1e1e] shadow-[0_10px_32px_rgba(0,0,0,.16)]">
-                            {activeView === 'editor' ? (
-                                <div className="flex h-full flex-grow">
-                                    <MonacoEditor
+                <div className="flex min-h-0 flex-1 flex-col gap-3 xl:flex-row">
+                    {/* Code Editor / Whiteboard */}
+                    <div className="order-2 min-h-0 flex-1 xl:order-1">
+                        <div className="h-full overflow-hidden rounded-lg border border-border bg-[#1e1e1e]">
+                            <div className={activeView === 'editor' ? 'flex h-full flex-grow' : 'hidden'}>
+                                <MonacoEditor
                                     options={{
                                         smoothScrolling: true,
                                         fastScrollSensitivity: 1,
@@ -433,71 +563,83 @@ export const CodeEditor = () => {
                                     theme="vs-dark"
                                     height="100%"
                                 />
-                                </div>
-                            ) : (
+                            </div>
+                            {/* Keep Whiteboard mounted even while viewing Editor so remote strokes are never missed */}
+                            <div className={activeView === 'whiteboard' ? 'h-full' : 'hidden'}>
                                 <Whiteboard roomId={user.roomId} username={user.name || "User"} socket={socket} />
-                            )}
+                            </div>
                         </div>
                     </div>
 
-                    {/* Unified Right Sidebar: Users, Chat, I/O */}
-                    <aside className="order-1 flex h-full min-h-0 flex-col rounded-xl border border-border bg-card xl:col-span-1 xl:order-2">
-                        {/* Tabs Navigation */}
-                        <div className="flex shrink-0 border-b border-border p-2">
-                            <button 
-                                onClick={() => setActiveTab('users')} 
-                                className={`flex-1 py-2 px-3 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'users' ? 'bg-blue-600 text-white shadow' : 'text-gray-400 hover:text-white hover:bg-white/10'}`}
+                    {/* Compact Right Sidebar: Users, Chat, I/O */}
+                    <aside className="order-1 flex max-h-[45vh] min-h-0 w-full shrink-0 flex-col rounded-lg border border-border bg-card xl:order-2 xl:max-h-none xl:w-[290px]">
+                        {/* Compact Tabs Navigation */}
+                        <div className="flex shrink-0 gap-1 border-b border-border p-1.5">
+                            <button
+                                onClick={() => setActiveTab('users')}
+                                className={`flex-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${activeTab === 'users' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground'}`}
                             >
-                                Users & Info
+                                People
                             </button>
-                            <button 
-                                onClick={() => setActiveTab('chat')} 
-                                className={`flex-1 py-2 px-3 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'chat' ? 'bg-blue-600 text-white shadow' : 'text-gray-400 hover:text-white hover:bg-white/10'}`}
+                            <button
+                                onClick={() => {
+                                    setActiveTab('chat');
+                                    setHasUnreadChat(false);
+                                }}
+                                className={`relative flex-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${activeTab === 'chat' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground'}`}
                             >
-                                Group Chat
+                                <span className="inline-flex items-center gap-1.5">
+                                    Chat
+                                    {hasUnreadChat && activeTab !== 'chat' && (
+                                        <span className="size-1.5 rounded-full bg-blue-400" aria-label="Unread chat messages" />
+                                    )}
+                                </span>
                             </button>
-                            <button 
-                                onClick={() => setActiveTab('io')} 
-                                className={`flex-1 py-2 px-3 text-sm font-medium rounded-md transition-all duration-200 ${activeTab === 'io' ? 'bg-blue-600 text-white shadow' : 'text-gray-400 hover:text-white hover:bg-white/10'}`}
+                            <button
+                                onClick={() => {
+                                    setActiveTab('io');
+                                    setHasUnreadOutput(false);
+                                }}
+                                className={`relative flex-1 rounded-md px-2 py-1.5 text-xs font-medium transition-colors ${activeTab === 'io' ? 'bg-primary text-primary-foreground' : 'text-muted-foreground hover:bg-muted hover:text-foreground'}`}
                             >
-                                I/O Output
+                                <span className="inline-flex items-center gap-1.5">
+                                    Output
+                                    {hasUnreadOutput && activeTab !== 'io' && (
+                                        <span className="size-1.5 rounded-full bg-emerald-400" aria-label="New execution output" />
+                                    )}
+                                </span>
                             </button>
                         </div>
 
                         {/* Tab Contents - Using hidden class to maintain state across switches */}
-                        <div className={`flex-1 min-h-0 overflow-y-auto custom-scrollbar pr-2 pb-10 ${activeTab === 'users' ? 'flex flex-col gap-6' : 'hidden'}`}>
-                            <UserList 
-                                users={connectedUsers} 
-                                roomId={user.roomId} 
+                        <div className={`min-h-0 flex-1 overflow-hidden ${activeTab === 'users' ? 'flex flex-col' : 'hidden'}`}>
+                            <UserList
+                                users={connectedUsers}
+                                roomId={user.roomId}
                                 localUserId={user.id}
                                 localUserName={user.name}
-                                localStream={localStream}
-                                remoteStreams={remoteStreams}
-                                micEnabled={micEnabled}
-                                videoEnabled={videoEnabled}
-                                toggleMic={toggleMic}
-                                toggleVideo={toggleVideo}
+                                ownerId={ownerId}
+                                onKickUser={handleKickUser}
                             />
                         </div>
 
-                        <div 
-                            className={`flex-1 min-h-0 ${activeTab === 'chat' ? 'flex flex-col' : 'hidden'} group relative`}
+                        <div
+                            className={`min-h-0 flex-1 ${activeTab === 'chat' ? 'flex flex-col' : 'hidden'} group relative`}
                             onDoubleClick={() => setIsChatZoomed(true)}
                         >
-                            {/* Make chat window span full height properly */}
                             <div className="h-full">
-                                <div className="absolute top-2 right-2 bg-black/60 rounded px-2 py-1 text-xs text-white opacity-0 group-hover:opacity-100 transition-opacity z-10 pointer-events-none">
-                                    Double-click to Zoom
+                                <div className="pointer-events-none absolute right-2 top-2 z-10 rounded bg-black/60 px-1.5 py-0.5 text-[10px] text-white opacity-0 transition-opacity group-hover:opacity-100">
+                                    Double-click to zoom
                                 </div>
-                                <ChatWindow 
-                                    messages={chatMessages} 
-                                    localUserId={user.id || ""} 
-                                    onSendMessage={handleSendChatMessage} 
+                                <ChatWindow
+                                    messages={chatMessages}
+                                    localUserId={user.id || ""}
+                                    onSendMessage={handleSendChatMessage}
                                 />
                             </div>
                         </div>
 
-                        <div className={`flex-1 min-h-0 ${activeTab === 'io' ? 'block' : 'hidden'}`}>
+                        <div className={`min-h-0 flex-1 ${activeTab === 'io' ? 'block' : 'hidden'}`}>
                             <CodeOutput
                                 output={output}
                                 onClear={() => setOutput([])}
@@ -507,6 +649,20 @@ export const CodeEditor = () => {
                         </div>
                     </aside>
                 </div>
+
+                {/* Slim Collapsible Video Call Strip */}
+                <VideoStrip
+                    users={connectedUsers}
+                    localUserId={user.id}
+                    localUserName={user.name}
+                    localStream={localStream}
+                    remoteStreams={remoteStreams}
+                    remoteMediaStates={remoteMediaStates}
+                    micEnabled={micEnabled}
+                    videoEnabled={videoEnabled}
+                    toggleMic={toggleMic}
+                    toggleVideo={toggleVideo}
+                />
             </div>
 
             {/* Zoomed Chat Modal */}

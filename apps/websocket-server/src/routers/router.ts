@@ -22,6 +22,11 @@ export type MessageTypes =
     | "whiteboard_stroke"
     | "whiteboard_clear"
     | "whiteboard_cursor"
+    | "request_whiteboard_history"
+    | "media_state"
+    | "request_media_states"
+    | "kick_user"
+    | "leave_room"
     | "ask_ai"
 
 interface MessageHandler {
@@ -32,11 +37,12 @@ const requestRouter: Record<string, MessageHandler> = {
     requestToGetUsers: async ( data, { userId, roomId, rooms, publisherClient }) => {
         const allUsersRaw = await publisherClient.hGetAll(`room:${roomId}:users`);
         const allUsers = Object.keys(allUsersRaw).map(id => ({ id, name: allUsersRaw[id] }));
+        const ownerId = await publisherClient.get(`room:${roomId}:owner`);
 
         publisherClient.publish(roomId, JSON.stringify({
             type: "broadcast",
             excludeUserId: null,
-            data: { type: "users", users: allUsers }
+            data: { type: "users", users: allUsers, ownerId }
         }));
     },
     
@@ -151,7 +157,10 @@ const requestRouter: Record<string, MessageHandler> = {
         }));
     },
 
-    whiteboard_stroke: (data, { userId, roomId, rooms, publisherClient }) => {
+    whiteboard_stroke: async (data, { userId, roomId, rooms, publisherClient }) => {
+        if (data.stroke) {
+            await publisherClient.rPush(`room:${roomId}:strokes`, JSON.stringify(data.stroke));
+        }
         publisherClient.publish(roomId, JSON.stringify({
             type: "broadcast", excludeUserId: userId, data: {
                 type: "whiteboard_stroke",
@@ -160,11 +169,127 @@ const requestRouter: Record<string, MessageHandler> = {
         }));
     },
 
-    whiteboard_clear: (data, { userId, roomId, rooms, publisherClient }) => {
+    whiteboard_clear: async (data, { userId, roomId, rooms, publisherClient }) => {
+        await publisherClient.del(`room:${roomId}:strokes`);
         publisherClient.publish(roomId, JSON.stringify({
             type: "broadcast", excludeUserId: userId, data: {
                 type: "whiteboard_clear"
             }
+        }));
+    },
+
+    request_whiteboard_history: async (data, { userId, roomId, publisherClient }) => {
+        if (!userId) return;
+        const rawStrokes = await publisherClient.lRange(`room:${roomId}:strokes`, 0, -1);
+        const strokes = rawStrokes
+            .map((raw: string) => {
+                try { return JSON.parse(raw); } catch { return null; }
+            })
+            .filter(Boolean);
+
+        publisherClient.publish(roomId, JSON.stringify({
+            type: "direct",
+            targetUserId: userId,
+            data: { type: "whiteboard_history", strokes }
+        }));
+    },
+
+    media_state: async (data, { userId, roomId, publisherClient }) => {
+        if (!userId) return;
+        const state = {
+            micEnabled: Boolean(data.micEnabled),
+            videoEnabled: Boolean(data.videoEnabled),
+        };
+        await publisherClient.hSet(`room:${roomId}:media`, userId, JSON.stringify(state));
+        publisherClient.publish(roomId, JSON.stringify({
+            type: "broadcast",
+            excludeUserId: userId,
+            data: {
+                type: "media_state",
+                userId,
+                ...state,
+            }
+        }));
+    },
+
+    request_media_states: async (data, { userId, roomId, publisherClient }) => {
+        if (!userId) return;
+        const raw = await publisherClient.hGetAll(`room:${roomId}:media`);
+        const states: Record<string, { micEnabled: boolean; videoEnabled: boolean }> = {};
+        for (const [id, json] of Object.entries(raw)) {
+            try {
+                states[id] = JSON.parse(json as string);
+            } catch {}
+        }
+        publisherClient.publish(roomId, JSON.stringify({
+            type: "direct",
+            targetUserId: userId,
+            data: { type: "media_states", states }
+        }));
+    },
+
+    kick_user: async (data, { userId, roomId, rooms, publisherClient }) => {
+        const targetUserId = data.targetUserId;
+        if (!userId || !targetUserId) return;
+
+        const ownerId = await publisherClient.get(`room:${roomId}:owner`);
+        if (!ownerId || userId !== ownerId) {
+            console.warn(`Unauthorized kick attempt by ${userId} in room ${roomId}`);
+            return;
+        }
+        if (targetUserId === ownerId) return;
+
+        await publisherClient.publish(roomId, JSON.stringify({
+            type: "direct",
+            targetUserId,
+            data: { type: "kicked", reason: "You were removed by the room owner." }
+        }));
+
+        await publisherClient.hDel(`room:${roomId}:users`, targetUserId);
+        await publisherClient.hDel(`room:${roomId}:media`, targetUserId);
+
+        const allUsersRaw = await publisherClient.hGetAll(`room:${roomId}:users`);
+        const allUsers = Object.keys(allUsersRaw).map(id => ({ id, name: allUsersRaw[id] }));
+
+        await publisherClient.publish(roomId, JSON.stringify({
+            type: "broadcast",
+            excludeUserId: null,
+            data: { type: "users", users: allUsers, ownerId }
+        }));
+
+        const targetConnections = (rooms[roomId] || []).filter((u: any) => u.userId === targetUserId);
+        if (targetConnections.length > 0) {
+            setTimeout(() => {
+                targetConnections.forEach((entry: any) => {
+                    try { entry.ws.close(4001, "Kicked by owner"); } catch {}
+                });
+            }, 150);
+        }
+    },
+
+    leave_room: async (data, { userId, roomId, publisherClient }) => {
+        if (!userId) return;
+        await publisherClient.hDel(`room:${roomId}:users`, userId);
+        await publisherClient.hDel(`room:${roomId}:media`, userId);
+
+        const allUsersRaw = await publisherClient.hGetAll(`room:${roomId}:users`);
+        const allUsers = Object.keys(allUsersRaw).map(id => ({ id, name: allUsersRaw[id] }));
+        let ownerId = await publisherClient.get(`room:${roomId}:owner`);
+
+        if (ownerId === userId) {
+            if (allUsers.length > 0) {
+                ownerId = allUsers[0].id;
+                await publisherClient.set(`room:${roomId}:owner`, ownerId);
+            } else {
+                ownerId = null;
+                await publisherClient.del(`room:${roomId}:owner`);
+            }
+        }
+
+        await publisherClient.publish(roomId, JSON.stringify({
+            type: "broadcast",
+            excludeUserId: null,
+            data: { type: "users", users: allUsers, ownerId }
         }));
     },
 

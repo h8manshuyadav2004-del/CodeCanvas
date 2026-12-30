@@ -90,42 +90,51 @@ async function start_process() {
 
         if (userId && name) {
             await publisherClient.hSet(`room:${roomId}:users`, userId, name);
+            // First user to join/create the room becomes owner (NX preserves owner across refresh)
+            await publisherClient.set(`room:${roomId}:owner`, userId, { NX: true });
         }
 
-        const allUsersRaw = await publisherClient.hGetAll(`room:${roomId}:users`);
-        const allUsers = Object.keys(allUsersRaw).map(id => ({ id, name: allUsersRaw[id] }));
-
-        await publisherClient.publish(roomId, JSON.stringify({
-            type: "broadcast",
-            excludeUserId: null,
-            data: { type: "users", users: allUsers }
-        }));
-
         if (rooms[roomId].length === 1) {
-            pubSubClient.subscribe(roomId, (message) => {
+            await pubSubClient.subscribe(roomId, (message) => {
                 try {
                     const parsed = JSON.parse(message);
                     if (parsed.type === "broadcast") {
                         rooms[roomId]?.forEach((user: any) => {
-                            if (user.userId !== parsed.excludeUserId) {
+                            if (user.userId !== parsed.excludeUserId && user.ws.readyState === 1) {
                                 user.ws.send(JSON.stringify(parsed.data));
                             }
                         });
                     } else if (parsed.type === "direct") {
                         const targetUser = rooms[roomId]?.find((u: any) => u.userId === parsed.targetUserId);
-                        if (targetUser) targetUser.ws.send(JSON.stringify(parsed.data));
+                        if (targetUser && targetUser.ws.readyState === 1) {
+                            targetUser.ws.send(JSON.stringify(parsed.data));
+                        }
                     } else {
                         rooms[roomId]?.forEach((user: any) => {
-                            user.ws.send(JSON.stringify({ type: "output", message: message }));
+                            if (user.ws.readyState === 1) {
+                                user.ws.send(JSON.stringify({ type: "output", message: message }));
+                            }
                         });
                     }
                 } catch(e) {
                     rooms[roomId]?.forEach((user: any) => {
-                        user.ws.send(JSON.stringify({ type: "output", message: message }));
+                        if (user.ws.readyState === 1) {
+                            user.ws.send(JSON.stringify({ type: "output", message: message }));
+                        }
                     });
                 }
             });
         }
+
+        const allUsersRaw = await publisherClient.hGetAll(`room:${roomId}:users`);
+        const allUsers = Object.keys(allUsersRaw).map(id => ({ id, name: allUsersRaw[id] }));
+        const ownerId = await publisherClient.get(`room:${roomId}:owner`);
+
+        await publisherClient.publish(roomId, JSON.stringify({
+            type: "broadcast",
+            excludeUserId: null,
+            data: { type: "users", users: allUsers, ownerId }
+        }));
 
         ws.on('message', (message) => {
             let data;
@@ -257,21 +266,27 @@ async function start_process() {
         });
 
         ws.on("close", async () => {
+            if (!rooms[roomId]) return;
+
             rooms[roomId] = rooms[roomId].filter(
-                (user: any) => user.userId !== userId
+                (user: any) => user.ws !== ws
             );
 
-            if (userId) {
+            // Only remove user from Redis presence if no replacement socket for the same userId is still open
+            const stillConnected = rooms[roomId].some((user: any) => user.userId === userId);
+            if (userId && !stillConnected) {
                 await publisherClient.hDel(`room:${roomId}:users`, userId);
+                await publisherClient.hDel(`room:${roomId}:media`, userId);
             }
 
             const allUsersRaw = await publisherClient.hGetAll(`room:${roomId}:users`);
             const allUsers = Object.keys(allUsersRaw).map(id => ({ id, name: allUsersRaw[id] }));
+            const ownerId = await publisherClient.get(`room:${roomId}:owner`);
 
             await publisherClient.publish(roomId, JSON.stringify({
                 type: "broadcast",
                 excludeUserId: null,
-                data: { type: "users", users: allUsers }
+                data: { type: "users", users: allUsers, ownerId }
             }));
 
             if (rooms[roomId].length === 0) {

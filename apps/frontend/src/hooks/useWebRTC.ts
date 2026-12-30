@@ -7,9 +7,15 @@ const ICE_SERVERS = {
     ],
 };
 
+export interface PeerMediaState {
+    micEnabled: boolean;
+    videoEnabled: boolean;
+}
+
 export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: string, connectedUsers: any[]) => {
     const [localStream, setLocalStream] = useState<MediaStream | null>(null);
     const [remoteStreams, setRemoteStreams] = useState<Record<string, MediaStream>>({});
+    const [remoteMediaStates, setRemoteMediaStates] = useState<Record<string, PeerMediaState>>({});
     
     const peerConnections = useRef<Record<string, RTCPeerConnection>>({});
     const makingOffer = useRef<Record<string, boolean>>({});
@@ -140,6 +146,12 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
                     delete isSettingRemoteAnswerPending.current[peerId];
                     delete pendingIceCandidates.current[peerId];
                     setRemoteStreams((prev) => {
+                        if (!(peerId in prev)) return prev;
+                        const next = { ...prev };
+                        delete next[peerId];
+                        return next;
+                    });
+                    setRemoteMediaStates((prev) => {
                         if (!(peerId in prev)) return prev;
                         const next = { ...prev };
                         delete next[peerId];
@@ -304,6 +316,69 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
         };
     }, [socket, createPeerConnection, flushPendingIceCandidates, roomId, userId]);
 
+    // Broadcast local mic/camera state so remote peers immediately hide frozen last video frames
+    useEffect(() => {
+        if (!socket || !userId || !roomId) return;
+
+        const sendState = () => {
+            if (socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({
+                    type: "media_state",
+                    roomId,
+                    micEnabled,
+                    videoEnabled,
+                }));
+            }
+        };
+
+        if (socket.readyState === WebSocket.OPEN) {
+            sendState();
+        } else {
+            socket.addEventListener("open", sendState);
+            return () => socket.removeEventListener("open", sendState);
+        }
+    }, [socket, userId, roomId, micEnabled, videoEnabled]);
+
+    // Receive remote mic/camera states and request initial snapshot on connect
+    useEffect(() => {
+        if (!socket) return;
+
+        const requestStates = () => {
+            if (socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: "request_media_states", roomId }));
+            }
+        };
+
+        const handleMediaMessage = (event: MessageEvent) => {
+            try {
+                const data = JSON.parse(event.data);
+                if (data.type === "media_state" && data.userId) {
+                    setRemoteMediaStates((prev) => ({
+                        ...prev,
+                        [data.userId]: {
+                            micEnabled: Boolean(data.micEnabled),
+                            videoEnabled: Boolean(data.videoEnabled),
+                        },
+                    }));
+                } else if (data.type === "media_states" && data.states) {
+                    setRemoteMediaStates(data.states);
+                }
+            } catch {}
+        };
+
+        socket.addEventListener("message", handleMediaMessage);
+        if (socket.readyState === WebSocket.OPEN) {
+            requestStates();
+        } else {
+            socket.addEventListener("open", requestStates);
+        }
+
+        return () => {
+            socket.removeEventListener("message", handleMediaMessage);
+            socket.removeEventListener("open", requestStates);
+        };
+    }, [socket, roomId]);
+
     const toggleMic = async () => {
         if (micEnabled && localStream) {
             localStream.getAudioTracks().forEach(track => {
@@ -349,7 +424,7 @@ export const useWebRTC = (socket: WebSocket | null, userId: string, roomId: stri
     };
 
     return { 
-        localStream, remoteStreams, 
+        localStream, remoteStreams, remoteMediaStates,
         toggleMic, toggleVideo, 
         micEnabled, videoEnabled
     };

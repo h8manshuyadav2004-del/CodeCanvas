@@ -5,6 +5,10 @@ const USER_COLORS = [
     "#ff79c6", "#50fa7b", "#ffb86c", "#8be9fd",
     "#bd93f9", "#ff5555", "#f1fa8c", "#ff6e6e",
 ];
+const PALETTE_COLORS = [
+    "#f8fafc", "#7aa2f7", "#50fa7b", "#ffb86c", "#ff79c6", "#bd93f9",
+];
+const BOARD_BG = "#1e1e1e";
 const TOOLS = { PEN: "pen", ERASER: "eraser" };
 
 function getUserColor(username: string) {
@@ -21,6 +25,7 @@ interface Stroke {
     lineWidth: number;
     tool: string;
     author: string;
+    color?: string;
     ts?: number;
 }
 
@@ -37,15 +42,20 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
     const currentPath = useRef<{x: number, y: number}[]>([]);
 
     const [tool, setTool] = useState(TOOLS.PEN);
-    const [lineWidth, setLineWidth] = useState(3);
+    const [penSize, setPenSize] = useState(2);
+    const [eraserSize, setEraserSize] = useState(40);
+    const lineWidth = tool === TOOLS.ERASER ? eraserSize : penSize;
+    const [penColor, setPenColor] = useState(() => getUserColor(username));
     const [authorColors, setAuthorColors] = useState<Record<string, string>>({});
     const [drawing, setDrawing] = useState(false);
+    const [isHoveringBoard, setIsHoveringBoard] = useState(false);
+    const [eraserDisplaySize, setEraserDisplaySize] = useState({ width: 28, height: 28 });
     const [cursorPos, setCursorPos] = useState({ x: 0, y: 0 });
     const [remoteCursors, setRemoteCursors] = useState<Record<string, { x: number, y: number, updated_at: number }>>({});
     const lastCursorSend = useRef<number>(0);
     const saveTimer = useRef<ReturnType<typeof setTimeout>>();
 
-    const myColor = getUserColor(username);
+    const myColor = penColor;
     const themeColor = "#7aa2f7";
 
     function triggerAutoSave() {
@@ -60,7 +70,7 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
     function drawStroke(ctx: CanvasRenderingContext2D, stroke: Stroke) {
         if (!stroke.points || stroke.points.length < 2) return;
         ctx.beginPath();
-        ctx.strokeStyle = stroke.tool === TOOLS.ERASER ? "#0b1020" : getUserColor(stroke.author);
+        ctx.strokeStyle = stroke.tool === TOOLS.ERASER ? BOARD_BG : (stroke.color || getUserColor(stroke.author));
         ctx.lineWidth = stroke.lineWidth;
         ctx.lineCap = "round";
         ctx.lineJoin = "round";
@@ -113,6 +123,11 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
         if(e.clientX) setCursorPos({ x: e.clientX, y: e.clientY });
         
         if (overlayRef.current) {
+            const rect = overlayRef.current.getBoundingClientRect();
+            setEraserDisplaySize({
+                width: eraserSize * (rect.width / overlayRef.current.width),
+                height: eraserSize * (rect.height / overlayRef.current.height),
+            });
             const pos = getPos(e, overlayRef.current);
             const now = Date.now();
             // Throttled Network Request (Max 1 per 50ms)
@@ -131,7 +146,7 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
         const ctx = overlay.getContext("2d");
         if (ctx) {
             ctx.clearRect(0, 0, overlay.width, overlay.height);
-            drawStroke(ctx, { points: currentPath.current, lineWidth, tool, author: username });
+            drawStroke(ctx, { points: currentPath.current, lineWidth, tool, author: username, color: myColor });
         }
     }
 
@@ -144,7 +159,7 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
             currentPath.current = []; 
             return; 
         }
-        const stroke: Stroke = { points: currentPath.current, lineWidth, tool, author: username, ts: Date.now() };
+        const stroke: Stroke = { points: currentPath.current, lineWidth, tool, author: username, color: myColor, ts: Date.now() };
         
         const overlayCtx = overlayRef.current.getContext("2d");
         if (overlayCtx) {
@@ -171,11 +186,30 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
 
     useEffect(() => {
         if (!socket) return;
-        
+
+        const requestHistory = () => {
+            if (socket.readyState === WebSocket.OPEN) {
+                socket.send(JSON.stringify({ type: "request_whiteboard_history", roomId }));
+            }
+        };
+
         const handleMessage = (event: MessageEvent) => {
             try {
                 const data = JSON.parse(event.data);
-                if (data.type === "whiteboard_stroke") {
+                if (data.type === "whiteboard_history" && Array.isArray(data.strokes)) {
+                    const ctx = canvasRef.current?.getContext("2d");
+                    if (ctx && canvasRef.current) {
+                        ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
+                        const colors: Record<string, string> = {};
+                        data.strokes.forEach((stroke: Stroke) => {
+                            drawStroke(ctx, stroke);
+                            if (stroke?.author) {
+                                colors[stroke.author] = getUserColor(stroke.author);
+                            }
+                        });
+                        setAuthorColors(colors);
+                    }
+                } else if (data.type === "whiteboard_stroke") {
                     const ctx = canvasRef.current?.getContext("2d");
                     if (ctx && data.stroke) {
                         drawStroke(ctx, data.stroke);
@@ -194,6 +228,7 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
                     if(ctx && canvasRef.current) {
                         ctx.clearRect(0, 0, canvasRef.current.width, canvasRef.current.height);
                     }
+                    localStorage.removeItem(`whiteboard_${roomId}`);
                     setAuthorColors({});
                 }
             } catch (err) {
@@ -202,8 +237,28 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
         };
 
         socket.addEventListener("message", handleMessage);
-        return () => socket.removeEventListener("message", handleMessage);
-    }, [socket]);
+        if (socket.readyState === WebSocket.OPEN) {
+            requestHistory();
+        } else {
+            socket.addEventListener("open", requestHistory);
+        }
+
+        return () => {
+            socket.removeEventListener("message", handleMessage);
+            socket.removeEventListener("open", requestHistory);
+        };
+    }, [socket, roomId]);
+
+    useEffect(() => {
+        if (!overlayRef.current) return;
+        const rect = overlayRef.current.getBoundingClientRect();
+        if (rect.width > 0 && rect.height > 0) {
+            setEraserDisplaySize({
+                width: eraserSize * (rect.width / overlayRef.current.width),
+                height: eraserSize * (rect.height / overlayRef.current.height),
+            });
+        }
+    }, [eraserSize]);
 
     useEffect(() => {
         // Clean up stale cursors
@@ -221,17 +276,6 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
                 return changed ? next : prev;
             });
         }, 1500);
-
-        // Load saved state from local storage on mount
-        const savedData = localStorage.getItem(`whiteboard_${roomId}`);
-        if (savedData && canvasRef.current) {
-            const ctx = canvasRef.current.getContext("2d");
-            const img = new Image();
-            img.onload = () => {
-                ctx?.drawImage(img, 0, 0);
-            };
-            img.src = savedData;
-        }
 
         return () => clearInterval(interval);
     }, [roomId]);
@@ -279,13 +323,44 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
                     </button>
                 ))}
 
-                <div className="flex items-center gap-2 ml-4">
+                <div className="flex items-center gap-1.5 ml-2" aria-label="Pen colors">
+                    {PALETTE_COLORS.map((color) => (
+                        <button
+                            key={color}
+                            type="button"
+                            onClick={() => {
+                                setPenColor(color);
+                                setTool(TOOLS.PEN);
+                            }}
+                            aria-label={`Select color ${color}`}
+                            title={color}
+                            className={`size-4 rounded-full transition-transform hover:scale-110 ${
+                                tool === TOOLS.PEN && penColor === color
+                                    ? "ring-2 ring-white ring-offset-2 ring-offset-card"
+                                    : "border border-white/20"
+                            }`}
+                            style={{ backgroundColor: color }}
+                        />
+                    ))}
+                </div>
+
+                <div className="flex items-center gap-2 ml-3">
                     <input
-                        type="range" min={1} max={20} value={lineWidth}
-                        onChange={(e) => setLineWidth(Number(e.target.value))}
+                        type="range"
+                        min={tool === TOOLS.ERASER ? 10 : 1}
+                        max={tool === TOOLS.ERASER ? 100 : 20}
+                        value={lineWidth}
+                        onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (tool === TOOLS.ERASER) {
+                                setEraserSize(val);
+                            } else {
+                                setPenSize(val);
+                            }
+                        }}
                         style={{ width: 70, accentColor: themeColor }}
                     />
-                    <span className="text-xs w-4" style={{ color: themeColor }}>{lineWidth}</span>
+                    <span className="text-xs w-7" style={{ color: themeColor }}>{lineWidth}</span>
                 </div>
 
                 {Object.entries(authorColors).map(([author, color]) => (
@@ -316,19 +391,35 @@ export default function Whiteboard({ roomId, username, socket }: WhiteboardProps
                     ref={overlayRef}
                     width={1600} height={900}
                     onMouseDown={onPointerDown}
+                    onMouseEnter={() => setIsHoveringBoard(true)}
                     onMouseMove={onPointerMove}
                     onMouseUp={onPointerUp}
-                    onMouseLeave={onPointerUp}
+                    onMouseLeave={(e) => {
+                        setIsHoveringBoard(false);
+                        onPointerUp(e);
+                    }}
                     onTouchStart={onPointerDown}
                     onTouchMove={onPointerMove}
                     onTouchEnd={onPointerUp}
                     className="absolute inset-0 w-full h-full"
                     style={{
                         cursor: tool === TOOLS.ERASER
-                            ? "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'%3E%3Crect x='2' y='2' width='16' height='16' rx='2' fill='none' stroke='white' stroke-width='1.5'/%3E%3C/svg%3E\") 10 10, cell"
+                            ? "none"
                             : "url(\"data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='24' height='24' viewBox='0 0 24 24'%3E%3Cpath d='M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z' fill='none' stroke='white' stroke-width='1.5' stroke-linecap='round' stroke-linejoin='round'/%3E%3C/svg%3E\") 0 24, crosshair"
                     }}
                 />
+
+                {isHoveringBoard && tool === TOOLS.ERASER && cursorPos.x > 0 && (
+                    <div
+                        className="fixed pointer-events-none z-[999] border border-white/80 bg-[#1e1e1e]/40"
+                        style={{
+                            width: eraserDisplaySize.width,
+                            height: eraserDisplaySize.height,
+                            left: cursorPos.x - eraserDisplaySize.width / 2,
+                            top: cursorPos.y - eraserDisplaySize.height / 2,
+                        }}
+                    />
+                )}
 
                 {drawing && tool === TOOLS.PEN && (
                     <div
